@@ -1,0 +1,24 @@
+{% set scope=quote.payload.selection %}
+<article class="notice" id="analysis-preview">
+<small>发送前预览 · 尚未授权</small>
+<h2>{{'仅分析这次迁移' if quote.payload.batch else '每七天持续整理'}}</h2>
+{% if quote.payload.batch %}
+<p>已选 {{quote.draft_count}} 条草稿和 {{quote.old_count}} 条旧记忆。仅本次使用，不自动迁入、共享或开启持续整理。</p>
+{% if not quote.old_count %}<p class="warn">未选择旧记忆，旧项只按平台规则核对，不能判断全库是否存在语义冲突。</p>{% endif %}
+{% elif scope.future %}
+<p>范围包含「{{scope.collections|join('、')}}」以后新增的普通偏好。后续新增或更正可能直接发送，不再逐条询问。排除项优先。</p>
+{% else %}<p>只跟踪当前选定的 {{quote.old_count}} 条记忆及后续更正。不会检查其他新增偏好与它们的语义冲突。</p>{% endif %}
+{% if not quote.payload.batch %}<p>确认将替换当前周期设置，保留原有检查日期。未开启过的计划在七天后首次检查。</p>{% endif %}
+<p>以下为允许 {{ai_model}} 比较的普通偏好。只提交需要分析的片段与条件，隐藏账号、来源和真实标识。</p>
+{% for v in quote['items'] %}
+<section><small>{{"本次计划分析" if quote.scheduled[loop.index0] else "本次无需发送或未排入"}}</small><br><strong>{{v.topic}}</strong>　{{v.value}}{% if v.scene %}<p>仅用于 {{v.scene}}</p>{% endif %}</section>
+{% else %}<small>当前没有需要发送的内容。</small>{% endfor %}
+<p>另有 {{quote.local}} 条{{"草稿" if quote.payload.batch else "偏好"}}仅在平台内处理，{{quote.duplicates}} 条重复内容已折叠。{{quote.unreviewed}} 项未完成的比较不重发，{{quote.oversize}} 项过长未安排。</p>
+{% if quote.retry_count %}<p class="warn">包括 {{quote.retry_count}} 项已结清但没有有效结果的比较，重试可能重复计费。</p>{% endif %}
+<p>计费账号 {{ai_account}} · 共用月上限 {{yuan(quote.payload.monthly)}} · 本月可用 {{yuan(quote.remaining)}}</p>
+<p>按当前材料预计 {{quote.requests}} 次请求，合计预留 {{yuan(quote.reserve)}}，当前额度可覆盖 {{quote.covered}} 次。当前最多可预留 {{yuan([quote.remaining,quote.reserve,quote.cap]|min)}}，单批上限 {{yuan(quote.cap)}}。以服务商账单为准。</p>
+<p>费率有效期至北京时间 {{ai_rate_end}}。已发内容无法撤回。按账号适用的<a href="https://cdn.deepseek.com/policies/zh-CN/deepseek-open-platform-privacy-policy.html" rel="noreferrer">DeepSeek 隐私政策</a>，未另行约定时，输入输出可能用于训练和改进。</p>
+<form method="post" action="/actions">{{post('ai_confirm')}}{{field('key',quote.key)}}
+{{consent('同意上述范围、费用和发送方式','confirmed')}}
+<button>{{'确认本次分析' if quote.payload.batch else '确认持续整理'}}</button>　<a href="/console/memory">取消</a></form>
+</article>

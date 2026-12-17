@@ -1,0 +1,37 @@
+[
+  {
+    "provider": "ext.reading",
+    "resource": "books",
+    "url": "http://127.0.0.1:8032/mcp",
+    "fees": "合成示例，免费",
+    "version": "1.0",
+    "listing": {
+      "title": "读书会选书",
+      "author": "本仓示例开发者",
+      "description": "按读书会代号查询选书",
+      "destination": "本机独立示例 MCP",
+      "docs": "https://github.com/hensonzyw-git/OpenAlong/tree/main/examples"
+    },
+    "schemas": {
+      "lookup_title": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "maxLength": 30
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "outputs": {
+      "lookup_title": [
+        "code",
+        "title"
+      ]
+    }
+  }
+]

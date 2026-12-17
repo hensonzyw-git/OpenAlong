@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="{{ 'zh-CN' if user or zh else 'en' }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  {% set is_home = challenge or signed_in %}
+  {% if is_home %}
+  <title>OpenAlong · {{ '换个 Agent，不用从头再来' if zh else 'Switch agents. Keep going.' }}</title>
+  <meta name="description" content="{{ '用 OpenAlong 连接不同的 AI 助手，沿用个人偏好，接续项目，按授权使用自己的工具和数据。' if zh else 'Switch AI assistants without starting over. Share your preferences, project history, tools, and data on your terms.' }}">
+  {% else %}<title>{{ pages[tab] if tab else ('操作未完成' if zh else 'Sign in required') }} · OpenAlong</title>{% endif %}
+  <link rel="stylesheet" href="/website.css">
+  {% if is_home %}<link rel="stylesheet" href="/landing.css">{% endif %}
+  {% if user or is_home %}<script src="/website.js" defer></script>{% endif %}
+</head>
+{% macro brand(link=true) %}<a class="brand"{% if link %} href="/"{% endif %}>
+<svg width="40" height="34" viewBox="0 0 48 36" fill="none" aria-hidden="true">
+<path d="M18 13C9 2-1 18 7 25C16 33 26 7 35 8C47 9 45 31 32 26L27 22" stroke="currentColor" stroke-width="5.5" stroke-linecap="round"/>
+<circle cx="18" cy="13" r="3" fill="#e4a454"/></svg>OpenAlong</a>{% endmacro %}
+{% macro field(name,value) %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endmacro %}
+{% macro post(op,target='') %}{{ field('csrf', user.csrf) }}{{ field('op',op) }}{{ field('tab',tab) }}{{ field('target',target) }}{% endmacro %}
+{% macro check(name,value,text,on=false) %}<label class="check"><input type="checkbox" name="{{name}}" value="{{value}}" {% if on %}checked{% endif %}>{{text}}</label>{% endmacro %}
+{% macro chips(tools) %}<div class="wrap">{% for t in tools|sort %}<span class="chip">{{labels.get(t,t)}}</span>{% else %}<small>暂无</small>{% endfor %}</div>{% endmacro %}
+{% macro grants(h,kind,target,name,choices,version=0) %}
+{% set assigned=h.grants.get((kind,target),[]) %}
+<details class="permission"><summary>{{name}} <small>{{ assigned|length }} 项{% if kind=='memory' and (kind,target) not in h.grants %} · 继承集合{% endif %}</small></summary>
+<form action="/actions" method="post">
+{{post("grant",target)}}{{field("signature",h.signature)}}{{field("host",h.id)}}{{field("kind",kind)}}{{field("version",version)}}
+{% if kind=='service' %}<p>需要「发现工具」和「执行查询」。写入需另开「申请写入」。请在 <a href="/console/agents">Agent 连接</a> 先选择工具。</p>
+{% elif kind=='memory' %}<p>单条设置优先。取消全部选择可禁止此连接访问该条记录。</p>{% endif %}
+<div class="wrap">{% for k,v in choices.items() %}{{check("rights",k,v,k in assigned)}}{% else %}<p>尚无可分配的工具，请先在服务详情中核对。</p>{% endfor %}</div>
+{% if choices %}<button class="secondary">预览权限</button>{% endif %}
+{% if kind=='memory' and (kind,target) in h.grants %}<button class="quiet" name="inherit" value="1">恢复继承</button>{% endif %}
+</form></details>{% endmacro %}
+{% macro service_grants(h,s) %}{% if s.status!='removed' %}
+{% set choices={} %}{% for n in s.actions %}{% set _=choices.update({n:n}) %}{% endfor %}
+{{grants(h,'service',s.id,(s.label ~ ' · ' ~ (s.alias or s.resource) ~ ' · ' ~ s.id[:8]) if tab=='agents' else h.name ~ ' · ' ~ h.id[:8],choices,s.version or 0)}}
+{% endif %}{% endmacro %}
+{% macro review_list(items) %}
+{% for t in items %}<article>
+<small>{{t.created|stamp}} · 连接 {{t.host[:8]}} {% if t.service %} · 服务 {{t.service[:8]}}{% endif %}</small>
+<h3>{{t.name}}</h3>
+{% if t.note %}
+<p>{{t.detail.collection}} / {{t.detail.topic}} · {{ '更正 v' ~ t.detail.version if t.detail.version else '新增' }}</p>
+{% for m in memories if m.id==t.detail.memory_id %}<p>当前值　{{m.value}}</p>{% endfor %}<strong>拟保存　{{t.detail.value}}</strong>
+{% else %}
+{% for s in links if s.id==t.service %}<p>{{s.label}} · {{s.resource}} · {{t.fees or '服务暂不可用'}}</p>{% endfor %}
+<pre>{{t.detail|tojson(indent=2)}}</pre>{% endif %}
+<form action="/actions" method="post">{{post('note' if t.note else 'decide',t.id)}}
+{% if not t.note %}{{check("confirm","1","我已核对服务、内容及费用，同意发送申请。服务方可能还需确认。")}}{% endif %}
+<button name="answer" value="yes">{{'确认保存' if t.note else '确认发送'}}</button> <button name="answer" value="no" class="quiet">取消</button>
+</form></article>{% endfor %}
+{% endmacro %}
+{% macro remote_form(s=none) %}
+<form action="/actions" method="post">{{post("remote")}}
+{% if s %}{{field("old",s.id)}}{{field("version",s.version)}}
+<p class="warn">成功替换后原授权失效。{% if shared %}请重新核对并开通工具。{% else %}下列连接须重新核对并分配。{% endif %}</p>
+{% for h in hosts if h.grants.get(('service',s.id)) %}<p>{{h.name}} · {{h.id[:8]}}</p>{% else %}<p>暂无分配</p>{% endfor %}{% endif %}
+<label>公开 MCP 地址<input type="url" name="url" placeholder="https://…/mcp" value="{{s.resource if s else ''}}" required></label>
+<div class="grid"><label>服务名称<input name="label" placeholder="例如，读书会" value="{{s.label if s else ''}}" required></label>
+<label>账号别名<input name="alias" placeholder="仅用于自己辨认" value="{{s.alias if s else ''}}" required></label></div>
+<p>使用 OAuth 时留空凭据。仅在服务方提供专用只读凭据时填写，绝不要填 OpenAlong Key 或密码。</p>
+<label>专用凭据（可选）<input type="password" name="credential" autocomplete="off"></label>
+<label class="check"><input type="checkbox" name="allowed" value="yes" required>已核对目标域名，服务方允许通过 OpenAlong 中转</label>
+<div class="wrap"><button name="method" value="oauth">继续使用 OAuth</button><button class="secondary" name="method" value="bearer">用 Bearer 接入</button><button class="secondary" name="method" value="api_key">用 X-API-Key 接入</button></div>
+</form>{% endmacro %}
+{% if error %}
+<body class="public"><main class="login">{{brand()}}
+<h1>{{ '操作未完成' if zh else 'Sign in required' }}</h1><p>{{error}}</p><p><code>{{code}}</code></p><a class="button" href="/">{{ '返回首页' if zh else 'Back to home' }}</a>
+</main></body>
+{% elif is_home %}
+<body>
+{% include "landing.html" %}
+{% if challenge %}
+<main class="login" id="access" hidden>
+{{brand(false)}}
+<h1 id="title">{{ '登录' if zh else 'Sign in' }}</h1>
+<form action="/login" method="post" id="signin">
+  {{field("challenge",challenge)}}
+  <fieldset disabled>
+    <label id="invite-row" hidden>{{ '邀请码' if zh else 'Invitation code' }}<input name="invite" disabled maxlength="128" required autocomplete="off" spellcheck="false"></label>
+    <label>{{ '用户名' if zh else 'Username' }}<input name="username" autocomplete="username" autocapitalize="none" maxlength="128" spellcheck="false" required></label>
+    <label><span id="password-label">{{ '密码' if zh else 'Password' }}</span><input type="password" name="password" required maxlength="1024" autocomplete="current-password" aria-describedby="hint"></label>
+    <small id="hint" hidden></small>
+    <p id="feedback" role="alert" hidden></p>
+    <button class="full" type="submit"><span id="submit-label">{{ '登录' if zh else 'Sign in' }}</span><span aria-hidden="true">→</span></button>
+  </fieldset>
+</form>
+<div class="modes" hidden>
+  <span id="prompt">{{ '收到邀请？' if zh else 'Have an invitation?' }}</span>
+  <button type="button" data-mode="register">{{ '凭邀请注册' if zh else 'Sign up' }}</button>
+  <button type="button" data-mode="login" hidden>{{ '返回登录' if zh else 'Back to sign in' }}</button>
+  <button type="button" data-mode="resume" hidden>{{ '已有身份，继续开通' if zh else 'Resume sign-up' }}</button>
+</div>
+<button type="button" class="quiet" id="back-home">← {{ '返回首页' if zh else 'Back to home' }}</button>
+</main>
+{% endif %}
+</body>
+{% else %}
+<body class="console">
+<aside>{{brand()}}<nav>{% for k,title in pages.items() if k!='admin' or user.admin %}<a href="/console/{{k}}" {% if tab==k %}aria-current="page"{% endif %}>{{title}}</a>{% endfor %}</nav>
+<footer><small>{{'管理员' if user.admin else '个人账号'}} · {{user.owner[:8]}}</small>
+<form action="/actions" method="post">{{post("logout")}}<button class="quiet">退出登录</button></form><small>退出后有效的 Agent 连接仍可访问。</small></footer></aside>
+<main><header><small><a href="/">← 返回首页</a>　 /　 CONSOLE</small><h1>{{pages[tab]}}</h1>
+{% if tab=='agents' %}<a href="/install">在新 Agent 中安装 OpenAlong ↗</a>{% endif %}</header>
+{% if notice %}<article class="notice"><h3>{{notice}}</h3>
+{% if once %}<p>仅展示这一次，请立即复制并妥善保管。</p><code class="secret">{{once}}</code>
+<a href="/console/{{tab}}">我已保存，关闭</a>{% endif %}</article>{% endif %}
+{% import 'console_policy.html' as policy with context %}
+{% if shared and tab in ('agents','memory','projects','services') %}
+<p>当前和以后接入的 Agent 共用账号权限。{% if tab=='agents' %}在 <a href="/console/projects">项目历史</a>、<a href="/console/memory">个人记忆</a>、<a href="/console/services">我的服务与任务</a> 管理。{% endif %}</p>
+{% elif not shared and tab in ('home','memory','projects','services') %}
+<p class="warn">仍在使用旧权限。<a href="/console/agents">核对差异并切换为账号统一管理 →</a></p>
+{% endif %}
+{% if preview %}
+<article><small>保存前核对</small><h2>{{preview.name}} · {{preview.id[:8]}}</h2>
+{% if change.get('kind') %}<p>变更对象　{{change.get('target')}}</p>
+{% for s in links if s.id==change.get('target') %}<p>{{s.label}} · {{s.alias or s.resource}} · {{s.resource}}</p>{% endfor %}
+{% for p in projects if p.id==change.get('target') %}<p>{{p.title}}</p>{% endfor %}
+<h3>此次分配</h3>{% if change.get('inherit') %}恢复集合权限{% else %}{{chips(change.getlist('rights'))}}{% endif %}{% endif %}
+<h3>保存后可用工具</h3>{{chips(preview.active)}}
+{% if preview.preset %}<h3>以后自建项目的初始权限</h3>{{chips(preview.preset)}}{% endif %}
+{% if preview.pending %}<h3>待客户端补授权</h3>{{chips(preview.pending)}}{% endif %}
+{% if preview.enabled-preview.active-preview.pending %}<h3>未生效，需核对角色、连接状态或对象分配</h3>{{chips(preview.enabled-preview.active-preview.pending)}}{% endif %}
+{% if 'project.create' not in preview.enabled %}{% for p in projects if preview.grants.get(('project',p.id)) %}<p>保留已有分配　{{p.title}} · {{p.id}}</p>{% endfor %}{% endif %}
+<form action="/actions" method="post">{{post("apply")}}{{field("key",key)}}<button>确认保存</button> <a href="/console/{{tab}}">取消</a></form></article>
+{% elif oauth %}
+<article><small>服务方授权</small><h2>{{oauth.label}} · {{oauth.alias}}</h2><p>目标　{{oauth.url}}</p><p>登录　{{oauth.authorize}}</p><p>签发方　{{oauth.issuer}}</p>
+<p>有效期和续期能力以服务方返回为准。OpenAlong 会加密保管委托，可随时在这里移除并前往服务方吊销。</p>
+{% if before %}<h3>原有权限</h3>{{chips(before)}}<p>替换将清除原分配。取消可保留原委托。</p>{% endif %}
+<form method="post" action="/actions">{{post('authorize')}}{{field("key",key)}}
+<h3>选择本次请求的只读权限</h3><div class="wrap">{% for k in oauth.choices %}{{check("scope",k,k ~ (" · 原有" if k in before else " · 新增"))}}{% else %}<p>未列出候选范围，将在服务方核对默认授权。</p>{% endfor %}</div>
+<label class="check"><input type="checkbox" name="agree" value="1" required>只申请必要的查询权限。若服务方权限过大，我会取消。</label>
+<button>前往服务方授权 ↗</button> <a href="/console/services">取消</a></form></article>
+{% elif tab=='home' %}
+<p>当前账号　<code>{{user.owner}}</code></p>
+<div class="grid"><a class="metric" href="/console/agents"><b>{{hosts|length}}</b> Agent 连接 ↗</a><a class="metric" href="/console/services"><b>{{links|rejectattr("status","equalto","removed")|list|length}}</b> 我的服务 ↗</a></div>
+<h2>下一步</h2>
+{% if not hosts %}<article>还没有连接。<a href="/console/agents">创建 MCP Key 或用 OAuth 连接 Agent →</a></article>
+{% else %}<article><h3>最近的连接</h3>{% for h in hosts %}<a class="row" href="/console/agents#h-{{h.id}}">{{h.name}} · {{h.id[:8]}} <small>{{"闲置到期" if h.expired else "暂无可用工具" if not h.active else h.last|stamp if h.last else "已授权，尚未调用"}}</small></a>{% endfor %}</article>{% endif %}
+<h2>待本人确认</h2>
+{% if review_count %}<a class="row" href="/console/memory#advice">记忆有分歧 <small>{{review_count}} 项待核对 →</small></a>{% endif %}
+{% for t in pending %}<a class="row" href="/console/{{'memory' if t.note else 'services'}}">{{'是否保存记忆' if t.note else '业务申请 · ' ~ t.name}}<small>{{t.created|stamp}}</small></a>{% endfor %}{% if not pending and not review_count %}<p>暂无待确认的事项。</p>{% endif %}
+{% elif tab=='agents' %}
+<article><h2>连接新的 Agent</h2><code>{{endpoint}}</code><p>在客户端添加此 MCP 地址。支持 OAuth 的客户端可直接登录并同意。使用 Key 时把它存入客户端的安全凭据栏，以 Bearer 请求头发送，勿填入网址或对话。</p>
+<form class="inline" action="/actions" method="post">{{post("create")}}<input name="name" required maxlength="128" aria-label="连接名称" placeholder="连接名称，例如工作电脑"><button>创建 MCP Key</button></form><small>{% if shared %}新连接可使用已开放的范围。{{shared.summary}}。{% else %}新连接默认无权限。{% endif %}连续闲置 90 天后需重新授权。</small></article>
+{% if migration %}{{policy.transition()}}{% endif %}
+<h2>我的连接</h2>
+{% for h in hosts %}<article id="h-{{h.id}}"><small>{{h.kind}} · {{h.id}}</small><h2>{{h.name}}</h2>
+<p>{{"闲置到期，请重新授权" if h.expired else "暂无可用工具" if not h.active else "已授权，尚未调用" if not h.last else "最近成功　" ~ h.action ~ " · " ~ h.last|stamp}}</p>
+{{chips(h.active)}}{% if shared %}
+{% if h.pending %}<p>此连接的原有范围有限。需要更多能力时，请在原客户端重新连接账号。</p>{% endif %}
+{% else %}{% if h.pending %}<h3>待客户端补授权</h3>{{chips(h.pending)}}<p>回到原客户端重新发起授权，选择此连接并保留原权限。若必须先断开，旧访问将中断，新连接需要重新分配。</p>{% endif %}
+<details><summary>选择工具范围</summary>
+<form method="post" action="/actions">{{post('configure')}}{{field('host',h.id)}}{{field("signature",h.signature)}}
+<div class="wrap">{% for t,name in labels.items() %}{{check("tools",t,name ~ (" · 需补授权" if t not in h.ceiling else ""),t in h.enabled)}}{% endfor %}</div>
+<h3>以后由本连接创建的项目</h3><p>需同时勾选创建项目和对应工具。不会改变已有项目。</p>
+<div class="wrap">{% for k,v in project_rights.items() %}{% set n='project.append' if k=='append' else k %}{{check("preset",n,v,n in h.preset)}}{% endfor %}</div>
+<button>预览范围</button></form></details>
+<details><summary>分配对象和操作</summary><h3>记忆集合</h3>{% for c in collections %}{{grants(h,"collection",c,c,memory_rights)}}{% endfor %}
+<p>单条限制请到 <a href="/console/memory">个人记忆</a> 设置。</p>
+<h3>项目</h3>{% for p in projects %}{{grants(h,"project",p.id,p.title ~ " · " ~ p.id,project_rights)}}{% else %}<small>暂无项目。可先开启建项权。</small>{% endfor %}
+<h3>服务</h3>{% for s in links %}{{service_grants(h,s)}}{% endfor %}</details>
+{% endif %}
+{% if h.reviews %}{% include 'review_settings.html' %}{% endif %}
+<details><summary>管理连接</summary>
+<p>变更会影响所有使用同一凭据的设备。撤销后无法恢复。OAuth 闲置后请在原客户端重新授权。</p>
+<form action="/actions" method="post">{{post("revoke",h.id)}}{{field("signature",h.signature)}}
+<label class="check"><input required type="checkbox" name="confirm" value="1">已核对当前权限及受影响设备</label>
+{% if h.kind=='MCP Key' %}<button class="secondary" name="op" value="{{'recover' if h.expired else 'rotate'}}">{{'重新授权并换新' if h.expired else '轮换 Key'}}</button>{% endif %}
+<button class="danger">撤销连接</button></form></details>
+</article>{% else %}<p>暂无连接。{% if not shared %}创建后先选择工具，再分配对象。{% endif %}</p>{% endfor %}
+
+{% elif tab=='projects' %}
+{% if shared %}{{policy.defaults()}}{% else %}<p>在 Agent 对话中创建项目。这里可以查看历史，调整每条连接的权限。</p>{% endif %}
+{% for p in projects %}<article><small>{{p.stage}} · {{p.id}}</small><h2>{{p.title}}</h2><p>{{p.goal}}</p>
+{% if p.bindings %}
+<details><summary>关联仓库与目录 · {{p.bindings|length}}</summary>
+{% for b in p.bindings %}<p>{{b.alias}}　<small>{{'Git 仓库' if b.repository_id.startswith('git:') else '本地工作区'}} · {{b.attached|stamp}} 关联</small></p><code>{{b.repository_id}}</code>{% endfor %}
+<p>如需纠正关联，请在对应工作目录中让 Agent 重新核对。原有记录保留在原项目。</p></details>
+{% endif %}
+{% if p.records %}<h3>最近进展</h3>
+<small>{{(p.records[0].occurred_at or p.records[0].submitted)|stamp}}{% if p.records[0].topic %} · {{p.records[0].topic}}{% endif %}</small>
+<p>{{p.records[0].text}}</p>{% if p.records[0].next_step %}<p>下一步　{{p.records[0].next_step}}</p>{% endif %}
+{% endif %}
+<h3>当前决定</h3>
+{% for d in p.current_decisions %}<p>{{d.topic}} · {{d.version}}</p><blockquote>{{d.basis.text}}</blockquote><small>{{d.authority}} · {{d.record}}</small>
+{% else %}<p>暂无经核验的决定。Agent 写下的结论仅作工作记录。</p>{% endfor %}
+{% if p.needs_review %}<p>待核验　{{p.needs_review|join("、")}}</p>{% endif %}
+<details><summary>历史决定及依据 · {{p.decisions|length}}</summary>{% for d in p.decisions %}<p>{{d.topic}} · {{d.stage}} · {{d.version}} · {{d.approved|stamp}}</p><small>依据 {{d.record}}</small>{% endfor %}</details>
+<details data-history><summary>工作记录 · {{p.records|length}}</summary>
+{% if p.topics %}<label>按事项查看<select data-topics><option value="">全部事项</option>{% for topic in p.topics %}<option value="{{topic}}">{{topic}}</option>{% endfor %}</select></label>{% endif %}
+{% for r in p.records %}<section data-topic="{{r.topic or ''}}"><small>{{(r.occurred_at or r.submitted)|stamp}} · {{r.topic or '未分类'}} · {{ {'observation':'观察','proposal':'提案','question':'问题','attempt':'尝试','artifact':'产物','correction':'更正'}.get(r.kind, r.kind) }}</small>
+<p>{{r.text}}</p>{% if r.reason %}<p>原因　{{r.reason}}</p>{% endif %}{% if r.outcome %}<p>结果　{{r.outcome}}</p>{% endif %}{% if r.next_step %}<p>下一步　{{r.next_step}}</p>{% endif %}
+{% if r.commit %}<code>Git · {{r.commit[:12]}}</code>{% endif %}
+<details><summary>记录详情 · {{r.submitted|stamp}} 写入</summary><pre>{{r|tojson(indent=2)}}</pre></details>
+</section>{% endfor %}</details>
+{% if shared %}{{policy.scope('project',p.id,project_rights,'项目权限')}}{% else %}<details><summary>管理权限</summary>{% for h in hosts %}{{grants(h,'project',p.id,h.name ~ ' · ' ~ h.id[:8],project_rights)}}{% else %}请先连接 Agent。{% endfor %}</details>{% endif %}</article>
+{% else %}<article>还没有项目。{% if shared %}开启建项后，可在 Agent 中说出项目名称和目标。{% else %}先在 <a href="/console/agents">Agent 连接</a> 开启创建项目，随后在对话中说出项目名称和目标。{% endif %}</article>{% endfor %}
+{% elif tab=='memory' %}
+{% if memory_console %}{% include 'console_memory.html' %}{% endif %}
+{{review_list(pending|selectattr("note"))}}
+<p id="current-memory">默认关闭自动保存。开启后，Agent 可以保存你明确表达的普通长期偏好。敏感条目不会继承集合权限。</p>
+{% for c in collections %}<article class="memory-group"><h2>{{c}}</h2>
+{% if shared %}{{policy.scope('collection',c,memory_rights,'集合权限')}}{% else %}<details><summary>集合权限</summary>{% for h in hosts %}{{grants(h,'collection',c,h.name ~ ' · ' ~ h.id[:8],memory_rights)}}{% else %}请先连接 Agent。{% endfor %}</details>{% endif %}
+{% for m in memories if m.collection==c %}
+<section class="preference"{% if memory_console %} data-alias="{{m.details.aliases|join(' ')}}"{% endif %}><small>v{{m.version}} · {{m.changed|stamp}} {{' · 敏感' if m.sensitive else ''}}</small><h3>{{m.topic}}</h3><p>{{m.value}}</p>
+<details><summary>更正内容</summary><form action="/actions" method="post">{{post("correct",m.id)}}{{field("version",m.version)}}
+<textarea name="value" aria-label="记忆内容" required>{{m.value}}</textarea>{{check("sensitive","1","标为敏感并确认保存",m.sensitive)}}<button>保存更正</button></form></details>
+{% if memory_console %}{% include 'console_history.html' %}{% endif %}
+{% if shared %}{{policy.scope('memory',m.id,{'read':'读取'} if m.sensitive else memory_rights,'单条权限',collection=none if m.sensitive else c)}}{% else %}<details><summary>单条权限</summary>{% for h in hosts %}{{grants(h,'memory',m.id,h.name ~ ' · ' ~ h.id[:8],{'read':'读取'} if m.sensitive else memory_rights)}}{% endfor %}</details>{% endif %}</section>
+{% else %}<p>集合还没有记录。授权后可在 Agent 中提交长期偏好。</p>{% endfor %}</article>{% endfor %}
+{% elif tab=='services' %}
+{{review_list(pending|rejectattr("note"))}}
+{% if progress %}<article><h2>服务方当前回执</h2><pre>{{progress|tojson(indent=2)}}</pre></article>{% endif %}
+<article><h2>添加服务</h2><details><summary>自定义远程 MCP</summary>{{remote_form()}}</details>
+<details><summary>已有服务</summary>
+{% for ep in providers %}<h3>{{ep.details[0]}}</h3><small>{{ep.resource}} · {{ep.url}} · {{ep.fees}}</small>
+<form method="post" action="/actions">{{post("existing")}}{{field("provider",ep.provider)}}{{field("resource",ep.resource)}}
+<label>连接名称<input name="label" required></label>
+{% for tool in ep.schemas %}{{check('actions',tool,tool ~ (' · 查询' if ep.is_read(tool) else ' · 写入申请'))}}{% endfor %}
+{% if not ep.delegation %}<label>服务方专用凭据<input type="password" name="credential" required autocomplete="off"></label>{% endif %}<button>{{'向服务方申请授权' if ep.delegation else '连接'}}</button></form>
+{% else %}<p>暂无已配置的专用服务。可使用自定义 MCP。</p>{% endfor %}</details></article>
+<h2>已接入</h2>
+{% for s in links %}<article id="s-{{s.id}}"><div class="row"><h2>{{s.label}}</h2>
+<span class="chip">{{{'removed':'已移除','needs_reauth':'需重新连接','active':'已连接','disabled':'已停用'}.get(s.status,s.status)}}</span></div>
+<small>{{s.method or s.provider}} · {{s.id}}</small><p>{{s.resource}}</p>
+{% if s.alias %}<p>{{s.alias}}　<small>账号别名由本人填写，服务方未核实</small></p>{% endif %}
+{% if s.status=='removed' %}<p>平台已停止中转并清除凭据。上游状态请到服务方授权管理核对，必要时手动吊销。</p>
+{% else %}
+{% if s.reason %}<p class="warn">{{s.reason}}</p>{% endif %}
+{% if s.issuer %}<p>{{s.issuer}} · {{s.scopes|join('、') or '默认范围'}} · {{s.expires|stamp if s.expires else '期限未知'}} · {{'可尝试续期' if s.renewable else '到期需重新授权'}}</p>{% endif %}
+<p>最近查询　{{s.verified|stamp if s.verified else '尚无成功记录'}}</p>
+{{chips(s.actions)}}
+{% if s.method %}
+<details><summary>核对工具 · {{s.catalog|length}}</summary>
+<p>工具说明来自第三方。数据范围由服务方控制，未限制时可能查询整个账号。无法核对范围请勿启用。平台无法识别服务方未披露的变更。</p>
+{% if s.status=="active" %}<form method="post" action="/actions">{{post("sync")}}{{field("sid",s.id)}}<button class="secondary">刷新工具清单</button></form>{% endif %}
+{% for name,t in s.catalog.items() %}<section><h3>{{name}}</h3><p>{{t.description}}</p>{% if t.required %}<p>服务方声明的必需范围　{{t.required|join("、")}}</p>{% endif %}
+<details><summary>发送参数和服务方声明</summary><pre>{{t.schema|tojson(indent=2)}}
+{{t.annotations|tojson(indent=2)}}</pre></details>
+{% if t.reason %}<p class="warn">不可启用 · {{t.reason}}</p>
+{% else %}<form method="post" action="/actions">{{post("review",s.id)}}{{field("tool",name)}}{{field("version",s.version)}}
+{% if name in s.checks %}<small>用户已核对，平台未独立核验 · {{user.owner[:8]}} · {{s.checks[name].time|stamp}}</small><br><button class="danger">撤回所有 Agent 对本工具的访问</button>
+{% elif s.status=='active' %}
+{% for val,title in [('read','服务方凭据限只读'),('safe','仅查询，无其他副作用'),('free','不产生额外费用'),('range','已核对账号、参数和完整返回范围')] %}<label class="check"><input type="checkbox" name="checks" value="{{val}}" required>{{title}}</label>{% endfor %}
+<button>{{"对所有 Agent 开通" if shared else "允许平台代用"}}</button>{% endif %}</form>{% endif %}</section>{% endfor %}</details>
+{% endif %}
+{% if shared %}
+{% if s.actions %}{% set choices={} %}{% for n in s.actions %}{% set _=choices.update({n:n}) %}{% endfor %}
+{{policy.scope('service',s.id,choices,'服务权限',s.version or 0)}}{% endif %}
+{% else %}<details><summary>分配给 Agent</summary>{% for h in hosts %}{{service_grants(h,s)}}{% else %}请先连接 Agent。{% endfor %}</details>{% endif %}
+{% if s.method %}<details><summary>补授权或更换凭据</summary>{{remote_form(s)}}</details>{% endif %}
+<details><summary>管理服务</summary>
+{% if s.status in ('active','disabled') %}<form action="/actions" method="post">{{post("status",s.id)}}<button class="secondary" name="state" value="{{'active' if s.status=='disabled' else 'disabled'}}">{{'恢复仍有效的分配' if s.status=='disabled' else '停用服务'}}</button></form>{% endif %}
+<form action="/actions" method="post">{{post("status",s.id)}}<label class="check"><input type="checkbox" required name="confirm" value="yes">清除平台凭据和分配，另行核对服务方吊销状态</label><button name="state" value="removed" class="danger">移除服务</button></form></details>
+{% endif %}</article>
+{% else %}<p>尚未添加服务。连接后请核对工具范围。</p>{% endfor %}
+<article><h2>近期任务和回执</h2>
+{% for t in tasks %}<section><p>{{t.action}} · {{t.state}}</p><small>{{t.created|stamp}} · {{t.id}} · 服务 {{t.service[:8]}}</small>{% if t.receipt %}<pre>{{t.receipt}}</pre>{% endif %}{% if t.state=='sent_for_review' %}<form action="/actions" method="post">{{post('receipt',t.id)}}<button class="secondary">只查询服务方状态</button></form>{% endif %}{% if t.state=='unknown' %}<p>结果未知，请到服务方核对，避免重复提交。</p>{% endif %}</section>{% else %}<p>暂无任务</p>{% endfor %}
+<details><summary>第三方查询记录</summary>{% for c in calls %}<p>{{c.created|stamp}}　{{c.tool}} · {{c.outcome}}</p><small>服务 {{c.service[:8]}} · Agent {{c.host[:8]}} · {{c.ref}}</small>{% else %}<p>暂无调用</p>{% endfor %}</details></article>
+{% elif tab=='admin' %}
+<form class="inline" method="get"><input aria-label="搜索" name="q" placeholder="输入账号或邀请编号" value="{{q}}"><button class="secondary">查找</button></form>
+<article><h2>邀请注册</h2>
+<form method="post" action="/actions" class="inline">{{post('invite')}}<select name="days" aria-label="有效期"><option value="1">1 天</option><option value="7" selected>7 天</option><option value="30">30 天</option></select><button>生成邀请</button></form>
+<p>私下发送邀请码，受邀者在官网根地址注册。</p>
+{% for i in invites %}<div class="row"><div>{{i.id}}<br><small>{{'已使用 · ' ~ i.used if i.used else '已撤回' if i.revoked else '已过期' if i.expires<=now else '可用至 ' ~ i.expires|stamp}}</small></div>
+{% if not i.used and not i.revoked and i.expires>now %}<form method="post" action="/actions">{{post("cancel_invite",i.id)}}<button class="quiet">撤回</button></form>{% endif %}</div>{% endfor %}</article>
+<article><h2>账号</h2>
+{% for m in members %}<details><summary>{{m.owner}} · {{'管理员' if m.admin else '普通用户'}} · {{'正常' if m.enabled else '已停用'}}</summary>
+<small>注册于 {{m.created|stamp}}</small>
+<form method="post" action="/actions">{{post("disable" if m.enabled else "enable",m.owner)}}
+<label class="check"><input type="checkbox" required name="confirm" value="1">{{'确认终止该账号的网页会话、Agent 连接和待发任务，已发送的操作无法收回。' if m.enabled else '仅恢复本人登录，旧连接和任务不会恢复。'}}</label>
+<button class="{{'danger' if m.enabled else 'secondary'}}">{{'停用' if m.enabled else '恢复'}}</button></form></details>{% else %}无匹配账号{% endfor %}</article>
+<article><h2>管理记录</h2>{% for e in events %}<p>{{e.created|stamp}}　{{e.actor}} · {{e.action}} → {{e.target}} · {{e.result}}</p>{% endfor %}</article>
+{% endif %}
+</main></body>
+{% endif %}
+</html>

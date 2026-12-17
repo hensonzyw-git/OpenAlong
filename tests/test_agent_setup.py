@@ -1,0 +1,675 @@
+"""The portable installer only sees temporary client profiles and synthetic repositories."""
+
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from personal_open_platform.hub import agent_setup as setup
+from personal_open_platform.hub.setup_site import release
+
+
+@pytest.fixture(autouse=True)
+def private_home(tmp_path, monkeypatch):
+    monkeypatch.setattr(setup, "URL", "https://mcp.example.invalid/mcp/")
+    monkeypatch.chdir(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CODEX_HOME", str(home / ".codex"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / ".claude"))
+    for key in (
+        "CODEX_THREAD_ID",
+        "CODEX_CI",
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "SSH_CONNECTION",
+        "REMOTE_CONTAINERS",
+        "CODESPACES",
+        "CODEX_CLOUD_ENVIRONMENT",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    return home
+
+
+def git(root, *args):
+    return subprocess.check_output(
+        [
+            "git",
+            "-c",
+            "user.email=example@example.invalid",
+            "-c",
+            "user.name=Example",
+            "-c",
+            "commit.gpgSign=false",
+            *args,
+        ],
+        text=True,
+        cwd=root,
+        stderr=subprocess.PIPE,
+        env={
+            "HOME": str(Path.home()),
+            "PATH": os.environ["PATH"],
+            "GIT_CONFIG_NOSYSTEM": "1",
+        },
+    ).strip()
+
+
+def commit(root):
+    git(root, "commit", "--allow-empty", "-qm", "private fixture body")
+    return git(root, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def repo(tmp_path):
+    root = tmp_path / "projects" / "Sample Project"
+    root.mkdir(parents=True)
+    git(root, "init", "-q")
+    git(
+        root,
+        "remote",
+        "add",
+        "origin",
+        "https://alice:redacted@example.invalid/org/repo.git?a=TEST",
+    )
+    commit(root)
+    return root
+
+
+def test_project_ids_resolve_local_roots_without_reading_threads(repo):
+    cfg = setup.config_dir("codex") / ".codex-global-state.json"
+    cfg.parent.mkdir()
+    other = repo.parent / "plain"
+    other.mkdir()
+    extra = repo.parent / "extra"
+    extra.mkdir()
+    cfg.write_text(
+        json.dumps(
+            {
+                "project-order": ["id-2", "unmapped", "id-1"],
+                "local-projects": {
+                    "id-1": {"name": "private", "rootPaths": [str(repo), str(other)]},
+                    "id-2": {"rootPaths": [str(other)]},
+                    "id-3": {"rootPaths": [str(extra)]},
+                },
+                "electron-saved-workspace-roots": [str(repo)],
+                "thread-project-assignments": {"private": "unused"},
+            }
+        )
+    )
+    result = setup.discover("codex", None)
+    assert [row["title"] for row in result["candidates"]] == [
+        other.name,
+        repo.name,
+        extra.name,
+    ]
+    assert "private" not in str(result)
+    assert not result["uploaded"]
+    assert setup.codex_roots({"project-order": [str(other)]}) == [str(other)]
+    with pytest.raises(ValueError, match="workspace_paths_unavailable"):
+        setup.codex_roots({"project-order": ["unmapped"]})
+
+
+def test_discover_local_only(repo, private_home):
+    worktree = repo.parent / "worktree"
+    git(repo, "worktree", "add", "--detach", str(worktree))
+    plain = repo.parent / "plain"
+    plain.mkdir()
+    cfg = setup.config_dir("codex") / ".codex-global-state.json"
+    cfg.parent.mkdir()
+    cfg.write_text(
+        json.dumps(
+            {
+                "electron-saved-workspace-roots": list(
+                    map(
+                        str,
+                        (
+                            private_home,
+                            repo.parent,
+                            repo,
+                            worktree,
+                            plain,
+                            plain / "missing",
+                        ),
+                    )
+                )
+            }
+        )
+    )
+    result = setup.discover("codex", None)
+    assert result["coverage"] == "saved_workspaces"
+    assert result["uploaded"] is False
+    assert result["skipped_or_duplicate"] == [1, 2, 4, 6]
+    remote, local = result["candidates"]
+    assert remote["repository_id"] == setup.remote_identity(
+        "git@EXAMPLE.invalid:org/repo.git"
+    )
+    assert remote["repository_id"] == setup.remote_identity(
+        "ssh://user@example.invalid:22/org/repo"
+    )
+    assert remote["repository_id"] != setup.remote_identity(
+        "git@example.invalid:fork/repo"
+    )
+    assert local["repository_id"].startswith("workspace:")
+    assert remote["last_activity"] == int(git(repo, "log", "-1", "--format=%ct"))
+    assert all(
+        term not in str(result)
+        for term in ("redacted", "?a=", "example.invalid", str(repo.parent))
+    )
+    assert not (private_home / ".openalong").exists()
+    git(repo, "remote", "remove", "origin")
+    assert setup.repository(worktree)[1] == setup.repository(repo)[1]
+    assert setup.repository(repo)[2] == "local_git"
+
+
+def test_selection_and_history(repo, monkeypatch):
+    assert setup.discover(None, [repo])["coverage"] == "selected"
+    monkeypatch.chdir(repo)
+    assert setup.discover("codex", None)["coverage"] == "current_only"
+    first = git(repo, "rev-parse", "HEAD")
+    latest = commit(repo)
+    result = setup.history(repo, 1, None)
+    assert result["more"] and result["commits"][0]["commit"] == latest
+    assert "event_id" not in str(result) and "private fixture" not in str(result)
+    result = setup.history(repo, 1, latest)
+    assert not result["more"] and result["commits"][0]["commit"] == first
+    with pytest.raises(ValueError):
+        setup.history(repo, 5, "--output=other")
+
+
+@pytest.mark.parametrize("host", setup.EXPORT)
+def test_plugin_packages(host):
+    data = setup.plugin_zip(host)
+    assert data == setup.plugin_zip(host)
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        prefix = "" if host == "qwenwork" else "plugins/openalong/"
+        assert (
+            json.loads(z.read(prefix + ".mcp.json"))["mcpServers"]["openalong"]["url"]
+            == setup.URL
+        )
+        assert (
+            "project_context" in z.read(prefix + "skills/openalong/SKILL.md").decode()
+        )
+        assert all(
+            str(Path.home()).encode() not in z.read(name) for name in z.namelist()
+        )
+        if host in setup.NATIVE:
+            assert set(json.loads(z.read(prefix + "hooks/hooks.json"))["hooks"]) == {
+                "SessionStart",
+                "PostToolUse",
+                "Stop",
+            }
+        elif host == "workbuddy":
+            assert ".codebuddy-plugin/marketplace.json" in z.namelist()
+        else:
+            assert ".claude-plugin/plugin.json" in z.namelist()
+
+
+def test_standalone_cli(tmp_path):
+    script = tmp_path / "openalong.py"
+    script.write_bytes(Path(setup.__file__).read_bytes())
+
+    def run(*args):
+        return subprocess.run(
+            [sys.executable, "-I", str(script), *args], check=False, capture_output=True
+        )
+
+    args = ("export", "--host", "qwenwork", "--output", "kit.zip")
+    assert json.loads(run(*args).stdout)["reason"] == "instance_package_required"
+    assert not Path("kit.zip").exists()
+    script.write_bytes(release(setup.URL)["openalong.py"])
+    detected = json.loads(run("detect").stdout)
+    assert detected["status"] == "choose_host" and detected["resource"] == setup.URL
+    assert json.loads(run("install").stdout)["status"] == "incomplete"
+    invalid = run("history", "--limit", "0")
+    assert (
+        json.loads(invalid.stdout)["reason"] == "select_git_project_and_limit_1_to_200"
+    )
+    assert json.loads(run(*args).stdout)["status"] == "manual_import_required"
+    assert run(*args).returncode != 0
+    assert not (Path.home() / ".openalong").exists()
+
+
+def test_remote_or_ambiguous_requires_explicit_target(monkeypatch):
+    monkeypatch.setenv("CODEX_THREAD_ID", "thread")
+    assert setup.detect()["host"] == "codex"
+    monkeypatch.setenv("SSH_CONNECTION", "sample")
+    assert setup.detect()["host"] is None
+    monkeypatch.delenv("SSH_CONNECTION")
+    monkeypatch.setenv("CLAUDECODE", "1")
+    assert setup.detect()["host"] is None
+
+
+def test_never_adopt_conflicting_or_edited_install(monkeypatch, private_home):
+    config = setup.config_dir("codex") / "config.toml"
+    config.parent.mkdir()
+    original = '[mcp_servers.openalong]\ncommand="another"\n'
+    config.write_text(original)
+    with pytest.raises(ValueError, match="conflict"):
+        setup.lifecycle("install", "codex")
+    assert config.read_text() == original
+    config.write_text(f'[mcp_servers.openalong]\nurl="{setup.URL}"\n')
+    assert setup.existing_mcp("codex")
+    root = private_home / ".openalong" / "setup" / "codex"
+    root.parent.mkdir(parents=True)
+    with setup.write_bundle(root, "codex", "existing", root / setup.CONNECTOR):
+        assert not (root / "plugins/openalong/.mcp.json").exists()
+    old = (root / "receipt.json").read_bytes()
+    monkeypatch.setattr(setup, "VERSION", "0.2.0")
+    with (
+        pytest.raises(RuntimeError),
+        setup.write_bundle(root, "codex", "existing", root / setup.CONNECTOR),
+    ):
+        raise RuntimeError
+    assert (root / "receipt.json").read_bytes() == old
+    extra = root / "personal"
+    extra.write_text("preserve")
+    with pytest.raises(ValueError, match="edited"):
+        setup.lifecycle("uninstall", "codex")
+    assert extra.read_text() == "preserve"
+
+
+@pytest.fixture
+def run_hook(repo):
+    rid = setup.repository(repo)[1]
+
+    def send(
+        evt,
+        *,
+        session="one",
+        can_append=True,
+        proactive=True,
+        pid="project-id",
+        result=None,
+        host="codex",
+        **kw,
+    ):
+        data = {
+            "hook_event_name": evt,
+            "session_id": session,
+            "cwd": str(repo),
+            "transcript_path": "never-read",
+        }
+        if evt in ("list", "append", "search"):
+            data.update(
+                hook_event_name="PostToolUse",
+                tool_name=(
+                    "mcp__openalong__project_"
+                    if host == "codex"
+                    else "mcp__plugin_openalong_openalong__project_"
+                )
+                + evt,
+            )
+            if evt == "list" and result is None:
+                result = {
+                    "projects": [
+                        {
+                            "id": pid,
+                            "bindings": [
+                                {"repository_id": rid, "alias": "private name"}
+                            ],
+                            "can_append": can_append,
+                        }
+                    ],
+                    "proactive": proactive,
+                }
+            data["tool_response"] = {"structuredContent": result}
+        return setup.hook(host, {**data, **kw})
+
+    return rid, send
+
+
+@pytest.mark.parametrize("host", setup.NATIVE)
+def test_missing_append_one_retry_and_resume(repo, run_hook, host):
+    rid, send = run_hook
+    assert rid in str(send("SessionStart", host=host))
+    assert not send("list", host=host)
+    sha = commit(repo)
+    assert not send("Stop", host=host, stop_hook_active=True)
+    answer = send("Stop", host=host)
+    assert answer["decision"] == "block"
+    event_id = "hook:" + hashlib.sha256((rid + "\n" + sha).encode()).hexdigest()[:24]
+    assert (
+        event_id in answer["reason"]
+        and str(git(repo, "log", "-1", "--format=%ct")) in answer["reason"]
+    )
+    assert not send("Stop", host=host)
+    # Offline. A failed query isn't a receipt. Recheck after a fresh authorized read.
+    assert not send("list", host=host, result={"error": "offline"})
+    send("SessionStart", host=host, session="two")
+    assert event_id in str(send("list", host=host, session="two"))
+    assert not send("list", host=host, session="two")
+    assert not send(
+        "append",
+        host=host,
+        session="two",
+        tool_input={
+            "project_id": "project-id",
+            "repository_id": rid,
+            "commit": sha,
+            "text": "super private",
+        },
+        result={"record_id": "ref", "status": "recorded"},
+    )
+    assert not send("Stop", host=host, session="two")
+    assert not send("list", host=host, session="three")
+    checkpoint = (
+        Path.home()
+        / ".openalong"
+        / "checks"
+        / f"{host}-{setup.digest(setup.URL)}.sqlite"
+    )
+    assert checkpoint.stat().st_mode & 0o777 == 0o600
+    assert all(
+        text not in checkpoint.read_bytes()
+        for text in (
+            b"private name",
+            b"never-read",
+            b"super private",
+            b"private fixture",
+            b"project-id",
+            str(repo).encode(),
+        )
+    )
+    next_sha = commit(repo)
+    assert next_sha in send("Stop", host=host, session="two")["reason"]
+
+
+@pytest.mark.parametrize("missing", ["proactive", "can_append"])
+def test_disabled_permissions_and_rebinding(repo, run_hook, missing):
+    rid, send = run_hook
+    send("SessionStart")
+    send("list")
+    commit(repo)
+    assert not send("list", **{missing: False})
+    assert not send("Stop")
+    assert not send("list")
+    assert not send("Stop")
+    commit(repo)
+    assert not send("list", pid="different")
+    assert not send("Stop")
+    assert rid in str(send("SessionStart", session="new"))
+
+
+def test_offer_import_once_for_a_new_repository(run_hook):
+    _, send = run_hook
+    send("SessionStart")
+    assert not send("list", result={"error": "unavailable"})
+    empty = {"projects": [], "proactive": False}
+    assert "预览迁入" in str(send("list", result=empty))
+    send("SessionStart", session="second")
+    assert not send("list", result=empty, session="second")
+    assert not send("Stop", session="second")
+
+
+def test_interrupted_and_already_recorded(repo, run_hook):
+    rid, send = run_hook
+    send("SessionStart")
+    send("list")
+    sha = commit(repo)
+    send("SessionStart", session="new")
+    assert sha in str(send("list", session="new"))
+    send(
+        "search",
+        session="new",
+        tool_input={"project_id": "project-id"},
+        result={"records": [{"repository_id": rid, "commit": sha}]},
+    )
+    assert not send("list", session="resume")
+    assert not send("Stop", session="resume")
+
+
+def test_resume_native_failure_and_preserve_mcp(private_home, monkeypatch):
+    config = setup.config_dir("codex") / "config.toml"
+    config.parent.mkdir()
+    manual = f'[mcp_servers.openalong]\nurl="{setup.URL}"\n[mcp_servers.other]\ncommand="keep"\n'
+    config.write_text(manual)
+    folder = private_home / ".openalong" / "setup" / "codex"
+    source = f"[marketplaces.{setup.MARKET}]\nsource={json.dumps(str(folder))}\n"
+    installed = f'[plugins."{setup.PLUGIN}"]\nenabled=true\n'
+    commands = []
+
+    def invoke(host, *args):
+        assert host == "codex"
+        commands.append(args[0])
+        if args[:2] == ("marketplace", "add"):
+            config.write_text(manual + source)
+        elif args[:2] == ("marketplace", "remove"):
+            config.write_text(manual)
+        elif args[0] == "remove":
+            config.write_text(manual + source)
+        elif commands.count("add") == 1:
+            raise ValueError("interrupted")
+        else:
+            config.write_text(manual + source + installed)
+
+    monkeypatch.setattr(setup, "invoke", invoke)
+    monkeypatch.setattr(setup.shutil, "which", lambda name: name)
+    with pytest.raises(ValueError, match="interrupted"):
+        setup.lifecycle("install", "codex")
+    assert setup.lifecycle("doctor", "codex")["status"] == "incomplete"
+    assert setup.lifecycle("install", "codex")["connection"] == "existing"
+    assert not (folder / "plugins/openalong/.mcp.json").exists()
+    assert setup.lifecycle("install", "codex")["status"] == "already_installed"
+    assert setup.lifecycle("login", "codex")["status"] == "existing_connection"
+    assert setup.lifecycle("doctor", "codex")["status"] == "installed"
+    assert commands == ["marketplace", "add", "add"]
+    monkeypatch.setattr(setup, "VERSION", "0.2.0")
+    with pytest.raises(ValueError, match="review_changes"):
+        setup.lifecycle("install", "codex")
+    assert setup.lifecycle("update", "codex")["status"] == "updated"
+    assert setup.lifecycle("uninstall", "codex")["status"] == "uninstalled"
+    assert setup.lifecycle("uninstall", "codex")["status"] == "not_installed"
+    assert config.read_text() == manual
+    assert not folder.exists()
+
+
+def test_claude_user_install_ignores_project_overrides(monkeypatch, tmp_path):
+    state = setup.config_dir("claude") / ".claude.json"
+    state.parent.mkdir()
+    project = {"mcpServers": {"openalong": {"url": setup.URL}}}
+    local = {"projects": {str(Path.cwd()): project}}
+    state.write_text(json.dumps(local))
+    config = Path(".mcp.json")
+    config.write_text(json.dumps(project))
+    assert not setup.existing_mcp("claude")
+    config.write_text('{"mcpServers":{"openalong":{"command":"unrelated"}}}')
+    state.write_text(json.dumps({**project, **local}))
+    assert setup.existing_mcp("claude")
+    assert "unrelated" in config.read_text()
+    monkeypatch.chdir(tmp_path / "home")
+    assert setup.existing_mcp("claude")
+
+
+def test_legacy_mcp_and_unsafe_target(private_home):
+    config = setup.config_dir("codex") / "config.toml"
+    config.parent.mkdir()
+    config.write_text(
+        '[mcp_servers.openalong]\ncommand="python3"\n'
+        'args=["-I","-m","personal_open_platform.hub.desktop","serve","--profiles","file",'
+        '"--host","codex","--name","openalong"]\n'
+    )
+    with pytest.raises(ValueError, match="conflict"):
+        setup.existing_mcp("codex")
+    profile = private_home / "profiles.json"
+    config.write_text(config.read_text().replace('"file"', json.dumps(str(profile))))
+    for url in ("https://elsewhere.invalid/mcp/", setup.URL):
+        profile.write_text(json.dumps({"codex": {"openalong": {"url": url}}}))
+        if url == setup.URL:
+            assert setup.existing_mcp("codex")
+        else:
+            with pytest.raises(ValueError, match="conflict"):
+                setup.existing_mcp("codex")
+    (private_home / ".openalong").symlink_to(
+        private_home / ".codex", target_is_directory=True
+    )
+    with pytest.raises(ValueError, match="unsafe_setup_path"):
+        setup.lifecycle("install", "codex")
+
+
+def test_hook_rechecks_only_after_known_binding(repo, run_hook):
+    rid, send = run_hook
+    send("SessionStart")
+    commit(repo)
+    assert not send("Stop")
+    payload = {
+        "projects": [
+            {
+                "id": "project-id",
+                "bindings": [{"repository_id": rid}],
+                "can_append": True,
+            }
+        ],
+        "proactive": False,
+    }
+    send(
+        "list",
+        tool_response={
+            "structuredContent": None,
+            "content": [{"type": "text", "text": json.dumps(payload)}],
+        },
+    )
+    assert not send("Stop")
+    send("list")
+    sha = commit(repo)
+    send(
+        "append",
+        tool_input={"project_id": "project-id", "repository_id": rid, "commit": sha},
+        result={"status": "recorded", "record_id": "valid"},
+    )
+    assert not send("Stop")
+    next_sha = commit(repo)
+    send(
+        "append",
+        tool_input={
+            "project_id": "project-id",
+            "repository_id": rid,
+            "commit": next_sha,
+        },
+        tool_response={
+            "isError": True,
+            "structuredContent": {"status": "recorded", "record_id": "bad"},
+        },
+    )
+    prompt = send("Stop")["reason"]
+    assert sha not in prompt and next_sha in prompt
+
+
+@pytest.mark.parametrize(
+    ("host", "prefix", "shape"),
+    [
+        ("codex", "mcp__openalong__", "rpc"),
+        ("codex", "mcp__codex_apps__openalong__", "blocks"),
+        ("claude", "mcp__plugin_openalong_openalong__", "text"),
+    ],
+)
+def test_plugin_hook_protocol(repo, run_hook, host, prefix, shape):
+    """Use the public host payloads, including scoped and plugin MCP names."""
+    import re
+    import shlex
+
+    rid, send = run_hook
+    bundle = setup.plugin_files(host)
+    hooks = json.loads(bundle["hooks/hooks.json"])["hooks"]
+    matcher = hooks["PostToolUse"][0]["matcher"]
+    for name in ("project_list", "project_append", "project_search"):
+        assert re.fullmatch(matcher, prefix + name)
+    assert not re.fullmatch(matcher, "mcp__other_openalong__project_list")
+    if host == "codex":
+        assert (
+            json.loads(bundle[".codex-plugin/plugin.json"])["mcpServers"]
+            == "./.mcp.json"
+        )
+    # The plugin path can contain spaces. Never use cwd as the package root.
+    root = repo.parent / "plugin cache"
+    root.mkdir()
+    (root / "openalong.py").write_bytes(bundle["openalong.py"])
+    command = hooks["SessionStart"][0]["hooks"][0]["command"]
+    parts = [
+        s.replace("${CLAUDE_PLUGIN_ROOT}", str(root)) for s in shlex.split(command)
+    ]
+    parts[0] = sys.executable
+    reply = subprocess.check_output(
+        parts,
+        input=json.dumps(
+            {"hook_event_name": "SessionStart", "cwd": str(repo), "session_id": "one"}
+        ),
+        cwd=repo,
+        text=True,
+    )
+    assert rid in json.loads(reply)["hookSpecificOutput"]["additionalContext"]
+    result = {
+        "projects": [
+            {
+                "id": "project-id",
+                "bindings": [{"repository_id": rid}],
+                "can_append": True,
+            }
+        ],
+        "proactive": True,
+    }
+    responses = {
+        "rpc": {
+            "jsonrpc": "2.0",
+            "result": {"isError": False, "structuredContent": result},
+        },
+        "blocks": [{"type": "text", "text": json.dumps(result)}],
+        "text": json.dumps({"content": [{"type": "text", "text": json.dumps(result)}]}),
+    }
+    assert not send(
+        "list",
+        host=host,
+        tool_name=prefix + "project_list",
+        tool_response=responses[shape],
+    )
+    sha = commit(repo)
+    assert sha in send("Stop", host=host)["reason"]
+
+
+def test_preserve_other_instance_and_isolate_hook_data(private_home, monkeypatch):
+    root = private_home / ".openalong" / "setup" / "codex"
+    root.parent.mkdir(parents=True)
+    with setup.write_bundle(root, "codex", "existing", root / setup.CONNECTOR):
+        pass
+    initial = (root / "receipt.json").read_bytes()
+    with setup.checkpoint("codex") as db:
+        db.execute("INSERT INTO seen VALUES('prior')")
+    db.close()
+    monkeypatch.setattr(setup, "URL", "https://second.invalid/mcp/")
+    for action in ("install", "login", "update", "doctor", "uninstall"):
+        with pytest.raises(ValueError, match="different_instance_preserved"):
+            setup.lifecycle(action, "codex")
+    assert initial == (root / "receipt.json").read_bytes()
+    with setup.checkpoint("codex") as db:
+        assert db.execute("SELECT * FROM seen").fetchall() == []
+    db.close()
+
+
+def test_bridge_must_match_installer(private_home, monkeypatch):
+    artifacts = release(setup.URL)
+    script = private_home / "openalong.py"
+    script.write_bytes(artifacts["openalong.py"])
+    monkeypatch.setattr(setup, "__file__", str(script))
+    monkeypatch.setattr(
+        setup,
+        "CONNECTOR_SHA256",
+        hashlib.sha256(artifacts[setup.CONNECTOR]).hexdigest(),
+    )
+    source = private_home / setup.CONNECTOR
+    source.write_bytes(release("https://another.invalid/mcp/")[setup.CONNECTOR])
+    root = private_home / "destination"
+    with (
+        pytest.raises(ValueError, match="download_matching"),
+        setup.write_bundle(root, "codex", "bridge", root / setup.CONNECTOR),
+    ):
+        pytest.fail("wrong instance")
+    assert not root.exists()
+    source.write_bytes(artifacts[setup.CONNECTOR])
+    with setup.write_bundle(root, "codex", "bridge", root / setup.CONNECTOR):
+        assert (root / setup.CONNECTOR).read_bytes() == source.read_bytes()

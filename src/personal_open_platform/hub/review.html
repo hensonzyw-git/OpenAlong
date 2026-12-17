@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline'">
+<title>OpenAlong · 核对知识库申请</title>
+<style>
+:root{color-scheme:light dark;--ink:#132e33;--muted:#53676d;--line:#d8e4e2;--pane:#f6f9f8;--accent:#00685d;--on:#fff;--red:#9c382d}
+@media(prefers-color-scheme:dark){:root{--ink:#eef7f6;--muted:#b2c3c3;--line:#414d50;--pane:#1c2526;--accent:#76dbc8;--on:#122b29;--red:#ffb0a6}}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.55 system-ui,sans-serif;color:var(--ink);overflow-wrap:anywhere}
+main{max-width:680px;margin:auto;padding:18px;border:1px solid var(--line);border-radius:16px}
+header,footer{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+header{font-weight:600;color:var(--accent);font-size:13px}
+#state{font-size:12px;font-weight:500;color:var(--muted)}
+h1{font-size:19px;line-height:1.35;margin:12px 0 6px}
+p{margin:0;color:var(--muted)}
+#preview{font:13px/1.65 ui-monospace,monospace;max-height:17rem;overflow:auto;white-space:pre-wrap;unicode-bidi:plaintext;background:var(--pane);border:1px solid var(--line);border-radius:10px;margin:14px 0;padding:12px}
+#task{font:12px/1.5 ui-monospace,monospace;color:var(--muted);margin-top:12px}
+footer{margin-top:14px;border-top:1px solid var(--line);padding-top:14px}
+footer[hidden]{display:none}
+button{padding:8px 14px;background:transparent;color:var(--muted);font:inherit;font-weight:550;cursor:pointer;border-radius:9px;border:1px solid transparent}
+#reject{color:var(--red);border-color:var(--line);margin-left:auto}
+#approve{color:var(--on);background:var(--accent)}
+button:not(:disabled):hover{filter:brightness(.88)}
+button:disabled{opacity:.5;cursor:default}
+@media(max-width:420px){main{padding:14px}footer{gap:6px}button{padding:8px 9px}}
+</style>
+<main>
+<header><span id="owner">OpenAlong · 我的知识库</span><span id="state" role="status">载入中</span></header>
+<h1 id="title">核对申请</h1>
+<p id="summary"></p>
+<pre id="preview" tabindex="0" aria-label="本步待审内容" hidden></pre>
+<div id="task"></div>
+<footer hidden>
+<button id="later" disabled>稍后</button>
+<button id="reject" disabled>拒绝</button>
+<button id="approve" disabled>确认</button>
+</footer>
+</main>
+<script>
+const el = id => document.getElementById(id);
+const send = msg => parent.postMessage({jsonrpc:"2.0", ...msg}, "*");
+const text = v => typeof v === "string" && v.trim() !== "";
+const footer = document.querySelector("footer");
+const lock = disabled => footer.querySelectorAll("button").forEach(b => b.disabled = disabled);
+let task, current, pending, timer, sequence = 1;
+
+function stop(title, summary) {
+  clearTimeout(timer);
+  current = pending = null;
+  lock(true);
+  footer.hidden = el("preview").hidden = true;
+  el("preview").textContent = "";
+  el("state").textContent = "";
+  el("title").textContent = title;
+  el("summary").textContent = summary;
+}
+
+function unknown() {
+  stop("结果待核实", "请在原对话中按任务号查询进度，勿重复提交。");
+}
+
+function reopen() {
+  stop("请重新打开确认", "请在原对话中按任务号继续当前步骤，无需重新提交申请。");
+}
+
+function render(result, previous) {
+  clearTimeout(timer);
+  pending = null;
+  const data = result?.structuredContent;
+  if (result?.isError && text(data?.summary) && (!task || !data.task || task === data.task)) {
+    return stop(previous ? "请核对申请进度" : "本次无法确认", data.summary);
+  }
+  if (!data || result.isError || !text(data.task) || (task && data.task !== task)) return unknown();
+  task = data.task;
+  el("task").textContent = "任务 " + task;
+  const r = data.review;
+  const proof = result._meta?.proof;
+  if (!r) {
+    if (previous?.step === "send" && previous.choice === "approve" &&
+        data.stage === "service_pending") return reopen();
+    return stop("申请进度", text(data.summary) ? data.summary : "请在原对话中按任务号查询进度。");
+  }
+  const first = r.step === "send" && data.stage === "platform_pending";
+  const second = r.step === "execute" && data.stage === "service_pending";
+  if ((!first && !second) || r.channel !== "card" ||
+      ![proof, r.title, r.preview, r.approve, r.reject].every(text) ||
+      !Number.isSafeInteger(r.expires) || r.expires * 1000 <= Date.now() ||
+      (previous && !(second && previous.step === "send" &&
+        previous.choice === "approve" && previous.proof !== proof))) return reopen();
+  el("owner").textContent = first ? "1 / 2　OpenAlong" : "2 / 2　我的知识库";
+  el("title").textContent = r.title;
+  el("summary").textContent = data.summary !== r.title ? data.summary :
+    (first ? "本步只发送申请，生成草案还需要你的确认。" : "申请已送达。本步只保存草案，不会发布。");
+  el("preview").textContent = r.preview;
+  el("preview").hidden = footer.hidden = false;
+  el("preview").scrollTop = 0;
+  el("approve").textContent = r.approve;
+  el("reject").textContent = r.reject;
+  el("state").textContent = first ? "待批准发送" : "待确认执行";
+  current = {task, step:r.step, proof, expires:r.expires};
+  timer = setTimeout(reopen, r.expires * 1000 - Date.now());
+  lock(false);
+}
+
+function choose(event) {
+  if (!current || pending || event.detail > 1) return;
+  if (current.expires * 1000 <= Date.now()) return reopen();
+  const button = event.currentTarget;
+  const args = {task, step:current.step, proof:current.proof, choice:button.id};
+  button.blur();
+  lock(true);
+  current = null;
+  pending = {id:++sequence, ...args};
+  clearTimeout(timer);
+  timer = setTimeout(unknown, 45000);
+  el("state").textContent = "正在提交";
+  send({id:pending.id, method:"tools/call", params:{name:"decide_service_review", arguments:args}});
+}
+
+footer.querySelectorAll("button").forEach(b => b.onclick = choose);
+let initialized = false, opened = false;
+addEventListener("message", event => {
+  if (event.source !== parent || event.data?.jsonrpc !== "2.0") return;
+  const {id, method, result, params} = event.data;
+  if (id === 1 && result && !initialized) {
+    initialized = true;
+    send({method:"ui/notifications/initialized", params:{}});
+    new ResizeObserver(() => send({method:"ui/notifications/size-changed",
+      params:{height:document.body.offsetHeight}})).observe(document.body);
+  } else if (method === "ui/notifications/tool-result" && !opened) {
+    opened = true;
+    render(params);
+  } else if (pending && id === pending.id && !method) {
+    render(result, pending);
+  }
+});
+send({id:1, method:"ui/initialize", params:{protocolVersion:"2026-01-26",
+  appInfo:{name:"OpenAlong",version:"1.0.0"},appCapabilities:{}}});
+</script>
+</html>

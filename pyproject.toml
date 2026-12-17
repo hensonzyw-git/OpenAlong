@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "openalong"
+license = "PolyForm-Noncommercial-1.0.0"
+license-files = ["LICENSE"]
+version = "0.1.0"
+description = "Self-hosted MCP hub for shared memory, project history and tools"
+requires-python = ">=3.12"
+dependencies = [
+  "cryptography>=46",
+  "fastapi>=0.139,<1",
+  "httpx>=0.28,<1",
+  "jinja2>=3.1",
+  "jsonschema>=4.26.0",
+  "mcp>=1.24,<2",
+  "oauthlib>=3.3.1,<4",
+  "pillow>=12,<14",
+  "psycopg[binary]>=3.2,<4",
+  "pydantic>=2.13,<3",
+  "pyjwt>=2.10,<3",
+  "python-multipart>=0.0.20",
+  "uvicorn>=0.51,<1",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.4,<9", "httpx>=0.28,<1", "ruff>=0.15,<1"]
+
+[project.scripts]
+openalong = "personal_open_platform.hub.self_host:main"
+popctl = "personal_open_platform.__main__:main"
+pop-install = "personal_open_platform.hub.install:main"
+pop-hub = "personal_open_platform.hub.cli:main"
+pop-desktop = "personal_open_platform.hub.desktop:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/personal_open_platform"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src","scripts"]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py312"

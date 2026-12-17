@@ -1,0 +1,12 @@
+<form class="language" method="get">
+  <button type="submit" name="lang" value="{{ 'en' if zh else 'zh' }}"
+          aria-label="{{ 'Switch to English' if zh else '切换到中文' }}"
+          lang="{{ 'en' if zh else 'zh-CN' }}">
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+         stroke-width="1.7" aria-hidden="true">
+      <circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4.5" ry="10"/>
+      <path d="M2 12h20"/>
+    </svg>
+    {{ 'English' if zh else '中文' }}
+  </button>
+</form>

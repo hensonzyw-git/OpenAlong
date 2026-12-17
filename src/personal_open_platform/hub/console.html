@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{brand}} · 控制台</title>
+<style>
+:root{font:15px/1.65 system-ui,"PingFang SC",sans-serif;color:#203632;background:#f6f7f3;--ink:#15584c;--line:#dce4de}
+*{box-sizing:border-box}body,h1,h2,h3,p{margin:0}main,header{max-width:1120px;margin:auto;padding:0 26px}header{display:flex;align-items:center;justify-content:space-between;padding-top:26px;padding-bottom:26px}.logo{display:flex;align-items:center;gap:11px;font-weight:650;letter-spacing:.03em;font-size:18px}nav{display:flex;gap:7px;flex-wrap:wrap;border-bottom:1px solid var(--line);margin-bottom:35px}a{color:var(--ink)}nav a{padding:10px 15px;text-decoration:none;font-weight:550}nav a[aria-current=true]{border-bottom:3px solid var(--ink);color:#0a473c}h1{font-size:30px;letter-spacing:.02em;margin-bottom:7px}h2{font-size:18px;margin:25px 0 12px}h3{font-size:16px}small,.sub{color:#5a706b}main{padding-bottom:90px}.box,details{border:1px solid var(--line);border-radius:13px;padding:19px;background:white;margin:15px 0;overflow-wrap:anywhere}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:14px}.grid>.box{margin:0}.line,form{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.apart{justify-content:space-between}form{margin-top:12px}header form{margin:0}input,button,select,textarea{font:inherit;color:inherit;border-radius:8px;border:1px solid #cad7d1;background:white;padding:8px 11px;max-width:100%}textarea{width:100%;min-height:88px}input[type=checkbox]{accent-color:var(--ink);margin:0 6px 0 0}label{display:inline-flex;align-items:center}button,summary{cursor:pointer;font-weight:550}button{background:var(--ink);color:white;border-color:var(--ink);font-size:14px;white-space:nowrap}button:hover{filter:brightness(1.13)}.quiet{background:white;color:var(--ink);border-color:var(--line)}.danger{background:#fff7f3;color:#943c29;border-color:#edcbbe}summary{color:var(--ink)}pre,code{white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.65 ui-monospace,monospace}code{user-select:all}.pill{border-radius:8px;background:#e8f1ec;color:var(--ink);padding:3px 9px;font-size:13px}.notice{background:#e3f3e9;padding:15px;border-radius:10px;margin:14px 0;overflow-wrap:anywhere}.empty{margin-top:22px;padding:34px 22px;border:1px dashed #c2d0ca;border-radius:12px;text-align:center;color:#56706a}.login{max-width:460px;margin:12vh auto}.login input{flex:1;min-width:160px}.rule{padding:12px 0;border-top:1px solid var(--line)}.rule:first-child{border-top:0}.wide{flex:1;min-width:160px}details details{background:#fafbf9}.summary{margin:26px 0}.count{font-size:28px;font-weight:650;color:var(--ink)}.summary .box{display:flex;align-items:center;justify-content:space-between}.space{margin-top:15px}
+@media(max-width:620px){main,header{padding-left:15px;padding-right:15px}nav a{padding:6px 8px}h1{font-size:24px}.box,details{padding:14px}.summary{grid-template-columns:1fr 1fr;gap:7px}.summary .box{padding:10px}.count{font-size:21px}}
+</style>
+{% set tabs={'hosts':'连接与授权','memory':'个人记忆','transfer':'记忆迁移','organize':'语义整理','projects':'项目历史','services':'服务市场','audit':'任务与记录'} %}
+{% if restricted %}{% set tabs={'hosts':'连接与授权','projects':'项目历史','services':'服务市场','audit':'任务与记录'} %}{% endif %}
+{% if personal_service %}{% set tabs={'hosts':'连接与授权','services':'业务账号','audit':'任务与记录' if complete else '调用记录'} %}{% endif %}
+{% macro fields(op) %}<input type="hidden" name="op" value="{{op}}"><input type="hidden" name="tab" value="{{tab}}">{% endmacro %}
+{% macro grant(h,kind,target,label,options,collection=none) %}
+{% set inherited=grants.get((h.id,"collection",collection),[]) if collection else [] %}
+<form method="post" class="rule">{{fields('grant')}}<input type="hidden" name="host" value="{{h.id}}"><input type="hidden" name="kind" value="{{kind}}">
+{% if target %}<input type="hidden" name="target" value="{{target}}"><b>{{label}}</b>{% else %}<input name="target" placeholder="新增授权集合名" required>{% endif %}
+{% for key,title in options.items() %}<label><input name="rights" type="checkbox" value="{{key}}" {% if key in grants.get((h.id,kind,target),inherited) %}checked{% endif %}>{{title}}</label>{% endfor %}
+<button class="quiet">保存权限</button>
+{% if collection and (h.id,kind,target) in grants %}<button class="quiet" name="inherit" value="yes">恢复继承</button>{% endif %}</form>
+{% endmacro %}
+<header><div class="logo"><svg width="34" height="34" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#145648"/><path d="M9 23V12l9-5 9 5v11l-9 5-9-5m0-11 9 5 9-5m-9 5v11" fill="none" stroke="#c9efcb" stroke-width="2"/></svg>{{brand}}</div>
+{% if owner %}<form method="post">{{fields('logout')}}<small>{{owner}}</small><button class="quiet">退出</button></form>{% endif %}</header>
+<main>
+{% if tab=='login' %}
+<section class="login"><h1>打开本地控制台</h1><p class="sub">使用启动时指定的所有者口令。{% if personal_service %}个人服务登录密码仅在登录服务页面输入。{% endif %}会话一小时后过期。</p>
+<form method="post">{{fields('login')}}<input type="password" autocomplete="current-password" name="login" aria-label="所有者口令" required><button>登录</button></form>
+{% if error %}<p role="alert">{{error}}</p>{% endif %}</section>
+{% else %}
+<nav>{% for key,title in tabs.items() %}<a href="/?tab={{key}}" aria-current="{{'true' if key==tab else 'false'}}">{{title}}</a>{% endfor %}</nav>
+<h1>{{tabs[tab]}}</h1>{% if demo %}<div class="notice">本机演示 · 只用合成数据，退出后清空。服务账号已预置，可在连接与授权中分配读取权限。</div>{% endif %}
+{% if login_url %}<p><a rel="noreferrer" href="{{login_url}}">登录个人服务并授权 OpenAlong</a></p>{% endif %}
+{% if error %}<p class="box danger" role="alert">操作未完成 · {{error}}</p>{% endif %}
+{% if notice %}<div class="notice" role="status">{{notice}}{% if token %}<p>凭据仅显示这一次，请存入客户端的安全凭据设置。</p><code>{{token}}</code>{% endif %}</div>{% endif %}
+{% if tab in ('memory','transfer') %}<form method="post" class="box">{{fields('filter')}}<input class="wide" name="query" value="{{query}}" placeholder="查找集合、主题或内容" aria-label="筛选记忆"><button class="quiet">筛选记忆</button>{% if query %}<a href="/?tab={{tab}}">清除筛选</a>{% endif %}</form>{% endif %}
+{% if tab=='hosts' %}
+<p class="sub">每个客户端分别授权。取消所有勾选并保存即可收回对应权限。共用同一连接的多台设备会一起受影响。</p>
+{% if personal_service %}
+<p class="notice">个人服务账号 · {{brand}} · {{"按项授权，变更须本人确认" if complete else "只读"}}<br>登录服务 {{issuer}}。仅授权本服务，其他服务的权限保持不变。</p>
+{% else %}
+<div class="grid summary">{% for label,count in [('客户端',hosts|length),('记忆',memories|length),('服务账号',accounts|length)] if not restricted or label!='记忆' %}<div class="box"><b>{{label}}</b><span class="count">{{count}}</span></div>{% endfor %}</div>
+{% endif %}
+{% if review.due %}<div class="notice"><a href="/?tab=memory">待本人核对的记忆分歧 · {{review.due|length}} 组</a></div>{% endif %}
+{% if ai_due %}<div class="notice"><a href="/?tab=organize">待核对的语义建议 · {{ai_due}} 条</a></div>{% endif %}
+{% if restricted %}<p>个人记忆和共享权限请到官网查看。此处可管理项目和服务的授权。</p>
+{% elif continuous %}<p>在对应设备登录并同意后，在下方分配数据权限。成功的业务调用（含定时任务）会顺延该端的 90 天期限。</p>{% else %}
+<div class="box"><h3>连接一个客户端</h3>
+{% if mcp_url %}<p class="space">平台统一入口 · Streamable HTTP</p><code>{{mcp_url}}</code>
+<p class="sub">每个客户端单独创建连接。将仅显示一次的凭据填到该客户端的 Bearer Token 设置中，再展开下方连接并保存数据权限。</p>{% endif %}
+<form method="post">{{fields('connect')}}<input required name="name" placeholder="如 Muse" aria-label="客户端名称">
+{% if personal_service %}<input type="hidden" name="audience" value="{{personal_service}}">
+{% else %}<select name="audience" aria-label="服务入口"><option value="hub">平台统一入口</option>{% for a in ([] if complete else ['project'] if issuer else ['project','kb','wardrobe','finance']) %}<option>{{a}}</option>{% endfor %}</select>{% endif %}
+<label>有效天数　<input type="number" name="days" min="1" max="90" value="7" required></label>
+{% if personal_service %}<input required name="client" placeholder="预登记 client_id" aria-label="预登记客户端标识">
+{% elif issuer %}<input name="subject" placeholder="OAuth 用户 subject" {% if complete %}required{% endif %}><input name="client" placeholder="预登记 client_id">{% endif %}
+<button>创建连接</button></form><small>新连接默认没有数据权限。{% if issuer and not personal_service and not complete %}留空 OAuth 两项时签发专属凭据。{% endif %}</small></div>
+{% endif %}
+{% set memory_rights={'read':'读取','update':'更新','auto':'自动保存'} %}
+{% for h in hosts %}
+{% set live=not h.revoked and h.expires>clock %}
+<details><summary>{{h.name}}　<span class="pill">{{brand if personal_service else h.audience}}</span>　<small>{{'已撤销' if h.revoked else ('持续委托' if h.delegated else ('有效至 '+(h.expires|stamp) if live else '已过期'))}} · {{h.id[:8]}}{% if continuous %} · 上次有效使用 {{h.last_used|stamp if h.last_used else '暂无'}}{% endif %}</small></summary>
+{% if live or (continuous and not h.revoked) %}
+{% if h.audience=='hub' and not restricted %}
+<h2>共享记忆</h2><small>集合授权包括后续新增的普通条目。单条设置优先。敏感条目仅允许单独授权读取。普通条目开启自动保存也须勾选更新。</small>
+{% set groups=['个人'] %}{% for m in memories %}{% if m.collection not in groups %}{% set _=groups.append(m.collection) %}{% endif %}{% endfor %}
+{% for key in grants %}{% if key[0]==h.id and key[1]=='collection' and key[2] not in groups %}{% set _=groups.append(key[2]) %}{% endif %}{% endfor %}
+{% for g in groups %}{{grant(h,'collection',g,'集合 · '+g,memory_rights)}}{% endfor %}
+{{grant(h,'collection','','',memory_rights)}}
+{% for m in memories %}
+{% set mode='仅单独读取' if m.sensitive else ('单独设置' if (h.id,'memory',m.id) in grants else '继承集合') %}
+{{grant(h,'memory',m.id,m.collection+' · '+m.topic+' · '+mode,{'read':'读取'} if m.sensitive else memory_rights,none if m.sensitive else m.collection)}}
+{% endfor %}
+{% endif %}
+{% if h.audience in ('project','hub') and work %}<h2>项目</h2>{% for p in work %}{{grant(h,'project',p.id,p.title,{'read':'读取','append':'追加'})}}{% endfor %}{% endif %}
+{% if accounts %}<h2>可用服务</h2>{% for s in accounts if h.audience==s.audience and s.status=='active' and not s.changed %}
+<form method="post" class="rule">{{fields('grant')}}<input type="hidden" name="host" value="{{h.id}}"><input type="hidden" name="kind" value="service"><input type="hidden" name="target" value="{{s.id}}"><b>{{s.label}} · {{s.resource}}</b>
+{% for a in s.actions|decode %}<label><input name="rights" value="{{a}}" type="checkbox" {% if a in grants.get((h.id,'service',s.id),[]) %}checked{% endif %}>{{a}}</label>{% endfor %}<button class="quiet">保存权限</button></form>{% endfor %}{% endif %}
+{% if complete and h.limits %}
+<h2>业务申请与回执</h2>
+<p>只限制已有操作权限。关闭申请将取消尚未发送的申请。关闭任一项会撤回此连接的对话确认许可。</p>
+<form method="post">{{fields('write_rights')}}<input type="hidden" name="host" value="{{h.id}}"><input type="hidden" name="revision" value="{{h.limits.revision}}">
+<label><input name="request" type="checkbox" value="yes" {% if h.limits.request %}checked{% endif %}>提交申请</label>
+<label><input name="receipt" type="checkbox" value="yes" {% if h.limits.receipt %}checked{% endif %}>读取回执</label>
+<button class="quiet">保存申请与回执权限</button></form>
+{% endif %}
+{% if complete and h.reviews %}{% include 'review_settings.html' %}{% endif %}
+<form method="post">{{fields('revoke')}}<input type="hidden" name="host" value="{{h.id}}"><button class="danger">{{"撤销此客户端对本服务的访问" if personal_service else "撤销此客户端的全部访问"}}</button></form>
+{% endif %}</details>
+{% else %}<div class="empty">还没有客户端。{% if not restricted %}创建连接后，在这里选择它可以使用的记忆、项目和服务。{% endif %}</div>{% endfor %}
+{% elif tab=='memory' %}
+{% if ai_due %}<div class="notice"><a href="/?tab=organize">待核对的语义建议 · {{ai_due}} 条</a></div>{% endif %}
+{% include 'memory_review.html' %}
+<p class="sub">这里保存跨任务习惯。可单独授权<a href="/?tab=organize">每周语义整理</a>。原生 Agent 记忆和外部副本需要在来源端另行管理。</p>
+<div class="box"><h3>记录一条偏好</h3><form method="post">{{fields('save')}}<input required name="collection" value="个人" aria-label="集合"><input class="wide" name="topic" required placeholder="主题，如旅行节奏"><textarea name="value" required placeholder="只写希望长期保留的内容"></textarea><label><input type="checkbox" name="confirm" value="yes">敏感内容仅自己可见，逐条授权后才共享</label><button>保存记忆</button></form></div>
+{% for m in memories %}<section class="box"><div class="line apart"><h3>{{m.topic}}</h3><span class="pill">{{m.collection}} · v{{m.version}}</span></div>
+<p class="space">{{m.value}}</p><small>{{m.changed|stamp}} · {{m.source}} {{'· 仅单独授权' if m.sensitive else ''}}</small>
+<details><summary>更正、查看版本或删除</summary>
+<form method="post">{{fields('save')}}<input type="hidden" name="mid" value="{{m.id}}"><input type="hidden" name="version" value="{{m.version}}"><textarea name="value" required>{{m.value}}</textarea><label><input type="checkbox" name="confirm" value="yes">确认敏感内容仅单独授权</label><button>更新</button></form>
+{% for r in history if r.memory==m.id and r.version!=m.version %}<form method="post" class="rule">{{fields('restore')}}<input type="hidden" name="mid" value="{{m.id}}"><input type="hidden" name="version" value="{{m.version}}"><input type="hidden" name="restore" value="{{r.version}}"><small>v{{r.version}} · {{r.changed|stamp}} · {{r.source}}</small><span>{{r.value}}</span><label><input type="checkbox" name="confirm" value="yes">确认敏感内容</label><button class="quiet">恢复为新版本</button></form>{% endfor %}
+<form method="post">{{fields('delete')}}<input type="hidden" name="mid" value="{{m.id}}"><input type="hidden" name="version" value="{{m.version}}"><label><input type="checkbox" required>同时清除全部历史版本</label><button class="danger">删除此条</button></form></details></section>{% endfor %}
+
+{% elif tab=='organize' %}
+{% include 'semantic.html' %}
+{% elif tab=='transfer' %}
+{% include 'transfer.html' %}
+<p class="sub">需要比较不同说法时，可到<a href="/?tab=organize">语义整理</a>单独选择本批允许发送的片段。导入本身不会调用模型。</p>
+<h2>导出可迁移副本</h2><form class="box" method="post">{{fields('export')}}
+{% for m in memories %}<label><input type="checkbox" name="mid" value="{{m.id}}">{{m.collection}} / {{m.topic}}</label>{% else %}<span>暂无记忆</span>{% endfor %}
+<select name="format" aria-label="副本格式"><option value="pop.memory/1">v1 · 兼容的有效值</option><option value="pop.memory/2">v2 · 含别名和适用条件</option></select>
+<button>下载所选 JSON</button></form>
+{% elif tab=='projects' %}
+<p class="sub">提议与批准分别保留。导出的记录不包含知识库原文。</p>
+<form method="post" class="box">{{fields('project')}}<input required name="title" placeholder="项目名"><input required class="wide" name="goal" placeholder="项目目标"><input required name="stage" placeholder="当前阶段"><label><input name="reviews" type="checkbox" value="git">仅用本地 Git 评审清单批准，全部项目读者可见</label><button>创建项目</button></form>
+{% for p in work %}<section class="box"><h3>{{p.title}} · {{p.stage}}</h3>
+{% set source=p.context.review_source %}{% if source.kind=='git' %}<p class="space">评审来源 · {{source.repository}} · main / {{source.path}}<br>{{source.commit or "尚未取得提交"}}</p>{% endif %}
+<form method="post">{{fields('stage')}}<input type="hidden" name="project" value="{{p.id}}"><input name="goal" class="wide" value="{{p.goal}}"><input name="stage" value="{{p.stage}}"><button class="quiet">更新阶段与目标</button></form>
+{% for d in p.context.current_decisions %}<p class="notice">{{d.topic}} · {{d.basis.text}} · {{d.version}}<br><small>决定编号 {{d.id}}</small></p>{% endfor %}
+{% if p.context.needs_review %}<p class="danger">待核验 ·  {{p.context.needs_review|join('、')}}</p>{% endif %}
+{% for r in p.records %}<details><summary>{{r.kind}} · {{r.text}}</summary><p>{{r.reason}}</p><small>记录 {{r.id}} · 提交方 {{r.actor}} · {{r.submitted|stamp}}</small>
+{% if r.source_ref %}<p>原文定位 · {{r.source_ref.repository_id}} / {{r.source_ref.path}} @ {{r.source_ref.commit}} · 需另行核验原文</p>{% endif %}
+{% for d in p.approvals if d.record==r.id %}<p>{{d.topic}} · {{d.stage}} · {{d.version}} · {{d.approved|stamp}} · 决定编号 {{d.id}} {% if d.supersedes %}取代 {{d.supersedes}}{% endif %}</p>{% endfor %}
+{% if source.kind=='owner' %}<form method="post">{{fields('decision')}}<input type="hidden" name="project" value="{{p.id}}"><input type="hidden" name="record" value="{{r.id}}">
+<input name="topic" required placeholder="批准事项"><input name="stage" value="{{p.stage}}" required><input name="version" placeholder="正式版本" required>
+<input name="supersedes" placeholder="取代的决定编号（可选）"><input name="expires" type="number" placeholder="截止 Unix 秒（可选）"><button>以所有者身份批准</button></form>{% endif %}</details>{% endfor %}
+<form method="post">{{fields('project_export')}}<input type="hidden" name="project" value="{{p.id}}"><button class="quiet">导出项目与决定依据</button></form></section>{% endfor %}
+{% elif tab=='services' %}
+{% if freeze %}<p class="notice">旧管理台暂停新增和续授服务。未完成的授权请到服务方核对。</p>
+{% else %}
+{% if personal_service %}<p class="sub">先添加本服务的{{"" if complete else "只读"}}业务账号，再到「连接与授权」逐个选择客户端和操作。</p>
+{% else %}<p class="sub">先委托平台使用一个账号，再到「连接与授权」选择允许使用的端。服务账号与客户端授权可分别撤销。</p>
+<details><summary>选择客户端和接入方式</summary>
+{% if mcp_url %}<p>在本机客户端配置 <code>{{mcp_url}}</code> 和独立的 Bearer 凭据。远程服务器请先通过 SSH 转发端口。</p>{% else %}<p>在支持 MCP 的客户端添加平台的 /mcp/ 地址，完成 OAuth 授权后刷新工具。</p>{% endif %}<p>分别授权后，使用 search_services 选定账号，再用 execute_read_tool 核对业务结果。</p><p>本地客户端支持项目 .mcp.json 时可用 pop-install 管理配置。安装后仍需在客户端确认。关闭平台委托不会移除独立直连。</p></details>
+<h2>可选服务</h2>{% endif %}<div class="grid">
+{% for k,v in catalog.items() %}<section class="box"><div class="line apart"><h3>{{v[0]}}</h3><span class="pill">{{v[1]}}</span></div>
+<p>{{"仅开放下列已配置的只读操作" if personal_service and not complete else v[2]}}</p><p class="sub">数据发往{{v[3]}} · 真实主机首调待核验</p>
+{% if demo %}<small>{{'此演示不连接 GitHub' if k=='github' else '本机只读样本已准备，可分别用独立入口和平台中转'}}</small>{% elif k=='github' %}
+<a href="{{v[4]}}" rel="noreferrer">官方直连说明</a> · GitHub 账户方案
+<details><summary>委托读取单仓库 Issues</summary><p>仅使用测试仓库的细粒度只读令牌。平台加密代管，移除后请到 GitHub 吊销令牌。</p>
+<form method="post">{{fields('service')}}<input type="hidden" name="provider" value="github"><input type="hidden" name="actions" value="issue_read">
+<input name="label" required placeholder="账号别名"><input name="resource" required placeholder="owner/repository"><input type="password" name="credential" autocomplete="off" required placeholder="专用令牌"><button>保存只读委托</button></form></details>
+{% else %}{% if k.startswith('ext.') %}<a href="{{v[4]}}" rel="noreferrer">作者说明</a> · 只读中转{% elif issuer and not personal_service %}<small>个人服务账号单独授权 · 平台中转</small>{% else %}<small>直连路径 /{{k}}/mcp/ · 独立授权</small>{% endif %}
+{% for ep in endpoints if ep.provider==k and ep.enabled %}<details><summary>{{ep.resource}} · {{ep.version}}</summary>
+<p>目标 {{ep.url}} · {{ep.fees}}</p><form method="post">{{fields('service')}}<input type="hidden" name="provider" value="{{k}}"><input type="hidden" name="resource" value="{{ep.resource}}">
+<input name="label" required placeholder="账号别名"{% if ep.delegation %} value="{{ {'kb':'我的知识库','finance':'我的账本','wardrobe':'我的衣橱'}[k] }}"{% endif %}>{% if ep.delegation %}<small>用个人服务账号授权，平台加密保管短期凭据。单独给各客户端分配权限。</small>{% else %}<input type="password" name="credential" required placeholder="Provider 专属凭据" autocomplete="off">{% endif %}
+{% if personal_service %}<input type="hidden" name="audience" value="{{personal_service}}">
+{% elif not issuer and k in ('finance','kb','wardrobe') %}<select name="audience" aria-label="连接路线"><option value="hub">平台中转</option><option value="{{k}}">独立入口专用</option></select>{% endif %}
+{% for action in ep.schemas %}<label><input type="checkbox" name="actions" value="{{action}}">{{action}}</label>{% endfor %}<button>确认委托</button></form></details>
+{% else %}<p class="space">缺少已核验的服务入口。请先配置隔离 Provider。</p>{% endfor %}
+{% endif %}</section>{% endfor %}
+</div>
+{% if not personal_service %}<details><summary>只有本地源码的扩展</summary><p>远端客户端无法直接运行本地源码。需要已允许本地安装的客户端、运行环境及独立授权。平台不会代管未知源码或修改封闭客户端的配置。</p></details>
+{% endif %}{% endif %}<h2>我的服务账号</h2>
+{% for s in accounts %}<div class="box"><h3>{{s.label}} · {{s.resource}}</h3><p>{{s.status}} · {{s.audience}} · {{s.fees}} · {% if s.verified %}上次读取 {{s.verified|stamp}}{% else %}读取未核验{% endif %} {% if s.changed %}· 契约已变更或入口停用，请重新核对并新建委托{% endif %}</p>
+<p class="sub">范围 {{(s.actions|decode)|join('、')}}</p><p>影响客户端 {% for h in hosts if grants.get((h.id,'service',s.id)) %}{{h.name}} {% else %}无{% endfor %}</p>
+{% if not freeze and s.delegated and not s.changed and s.status in ('active','needs_reauth') %}<form method="post">{{fields('renew')}}<input type="hidden" name="sid" value="{{s.id}}"><button>重新登录并授权原范围</button></form>{% endif %}
+{% if s.status!='removed' %}<form method="post">{{fields('status')}}<input type="hidden" name="sid" value="{{s.id}}">
+{% if s.status=='active' %}<button name="state" value="disabled">停用此账号</button>{% elif s.status=='disabled' %}<button name="state" value="active">恢复原授权范围</button>{% endif %}
+<button name="state" value="removed" class="danger">移除并清除代管凭据</button></form>{% else %}<small>平台凭据已清除。上游撤权未核实，请到服务方账号设置处理。</small>{% endif %}</div>{% else %}<p class="empty">尚未添加服务账号。</p>{% endfor %}
+{% elif tab=='audit' %}
+<p class="sub">只查看进度不会重发请求或收费。结果未明时，请先在原服务核对。</p>
+{% for task in tasks %}<div class="box"><h3>{{task.name}} · {{task.action}} · {{task.state}}</h3>
+<p>{{task.label}} / {{task.resource}} · {{task.created|stamp}}</p><code>{{task.id}}</code>
+
+{% if task.delegated %}<p>发送后仍需在个人服务控制台确认执行。已送达的请求需到该服务核对或取消。</p>{% endif %}
+<pre>{{task.payload or task.receipt or ''}}</pre>
+{% set needs_preview = complete and personal_service=="kb" and task.action=="kb.publish" %}
+{% if needs_preview and task.id==review_id %}<h3>本次发布将写入以下内容</h3><pre>{{review_text}}</pre>{% endif %}
+{% if task.state=='pending' %}<p>费用 {{task.fees or '未核验'}}</p><form method="post" enctype="multipart/form-data">{{fields('decide')}}{% if not task.delegated and task.action=="wardrobe.prepare_asset_upload" %}<label>选择与上述摘要一致的衣物图片<input name="upload" type="file" accept="image/*"></label>{% endif %}<input type="hidden" name="task" value="{{task.id}}"><button name="choice" value="reject" class="quiet">拒绝</button>{% if needs_preview and task.id!=review_id %}<button name="choice" value="preview">核对发布内容</button>{% else %}<button name="choice" value="confirm" {% if task.locked %}disabled{% endif %}>{{"确认发布该版本" if needs_preview else "确认发送给服务方"}}</button>{% endif %}</form>{% endif %}</div>{% endfor %}
+<h2>最近调用</h2><div class="box">{% for e in events %}<div class="line rule"><small>{{e.created|stamp}}</small><b>{{e.action}}</b><span class="pill">{{e.result}}</span><small>端 {{e.host[:6]}} · 请求 {{e.id}}</small></div>{% else %}暂无调用记录。{% endfor %}</div>
+{% endif %}
+{% endif %}</main></html>

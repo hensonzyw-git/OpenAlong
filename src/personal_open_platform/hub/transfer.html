@@ -1,0 +1,135 @@
+{% set states={'analyzing':'等待分析','unreviewed':'分析未完成','pending':'待核对','sensitive':'须单独提交','transient':'临时或意图未确认','secret_rejected':'已拒收秘密','unknown':'数量未知','invalid_time':'时间格式无效','invalid_input':'内容格式无效','invalid_aliases':'别名无效','invalid_scene':'场景无效','invalid_bundle':'副本格式无效','merged':'已合并','added':'已新增','updated':'已更正','retained':'保留现有选择','reused':'沿用上次结果','project':'转项目处理','service':'留在原服务','exclude':'已排除','failed':'提交失败','undone':'已撤回','ready':'可一起采用','duplicate':'无变化','overwrite':'现值待核对','conflict':'有分歧','rebuild':'需单独重建','blocked':'需修改','deferred':'已暂缓','saved':'已保存','unchanged':'版本未变','stale_preview':'预览已过期，请核对最新内容与权限','group_failed':'本组未写入','owner_confirmation_required':'需单独确认'} %}
+{% macro batch_fields(op) %}
+{{ fields(op) }}<input type="hidden" name="batch" value="{{preview.id if preview else ""}}">
+{% endmacro %}
+{% macro item_fields(op,r) %}
+{{batch_fields(op)}}<input type="hidden" name="item" value="{{r.id}}"><input type="hidden" name="revision" value="{{r.revision}}">
+{% endmacro %}
+{% macro host_rules(group) %}
+{% for h in group.hosts %}
+<p class="sub">{{h.name}} · {% if not group.current %}选择共享后{% endif %}{% if not h.rights %}无权限{% endif %}{% if 'read' in h.rights %}读取 {% endif %}{% if 'update' in h.rights %}更新 {% endif %}{% if 'auto' in h.rights %}自动保存{% endif %}{{' · 单条设置' if h.exact else ''}}</p>
+{% else %}<small>当前没有可用连接</small>{% endfor %}
+{% endmacro %}
+<p class="sub">只复制本人要带走的偏好。每次最多 1 MB、500 项。多份材料可加入同一批次，一起核对。预览仅本人可见，不会修改现值、共享或发送给模型。</p>
+{% if batches %}
+<form method="post">{{fields('tr_open')}}<select name="batch" aria-label="已有批次">
+{% for b in batches %}<option value="{{b.id}}" {% if preview and preview.id==b.id %}selected{% endif %}>{{b.created|stamp}} · {{b.id[:8]}} · {{b.pending}} 项待处理</option>{% endfor %}
+</select><button class="quiet">查看批次与结果</button>{% if preview %}<a href="/?tab=transfer">另起一批</a>{% endif %}</form>
+{% endif %}
+{% if not preview or not preview.results %}
+<details {% if not preview %}open{% endif %}>
+<summary>{{'补入同批的其他来源' if preview else '开始迁入'}}</summary>
+<p class="sub">纯文本每行一条，可写成「主题｜偏好」。未指定集合时，先按副本建议或「个人」预览。没有明确来源的副本须单独核对。</p>
+<form method="post">{{batch_fields('preview')}}<input type="hidden" name="format" value="lines">
+<input required name="source" placeholder="来源，如手机副本" aria-label="文本来源">
+<input name="collection" placeholder="目标集合" aria-label="文本目标集合">
+<textarea required name="bundle" aria-label="复制的记忆" placeholder="会议纪要｜先写结论，再列下一步"></textarea>
+<button>预览复制内容</button></form>
+<form class="rule" method="post" enctype="multipart/form-data">{{batch_fields('preview')}}
+<input type="file" name="file" accept=".json" aria-label="JSON 文件">
+<input name="source" placeholder="来源，可沿用文件内标签" aria-label="JSON 来源">
+<input name="collection" placeholder="目标集合" aria-label="JSON 目标集合">
+<textarea name="bundle" aria-label="JSON 副本" placeholder='[{"topic":"旅行","value":"行程留半天空档","source":"手机副本"}]'></textarea>
+<button>预览 JSON</button><small>支持数组、pop.memory/1 和 pop.memory/2</small></form>
+<form class="rule" method="post">{{batch_fields('preview')}}<input type="hidden" name="format" value="missing">
+<input required name="source" placeholder="暂时无法取得的来源"><button class="quiet">记录为数量未知</button></form>
+</details>
+{% endif %}
+{% if report %}<div class="notice" role="status">{% for r in report %}<p>{{r.topic or r.group[:8]}} · {{states.get(r.status,r.status)}}{% if r.version %} · v{{r.version}}{% endif %}</p>{% endfor %}</div>{% endif %}
+{% if preview %}
+<h2>批次 {{preview.id[:8]}} · 按来源核对</h2>
+{% for s in preview.sources %}
+<div class="rule"><b>{{s.source}}</b>　原始 {{s.originals}} 项 · 拆分后 {{s.parts}} 项
+{% for state,count in s.counts.items() %}<span class="pill">{{states.get(state,state)}} {{count}}</span> {% endfor %}</div>
+{% endfor %}
+<details><summary>原始序号、去向和须单独处理的内容</summary>
+{% for r in preview.rows %}
+<div class="rule">{{r.source}}{% if r.line %} · 第 {{r.line}} 项 / {{r.part}}{% endif %} · {{states.get(r.state,r.state)}}
+{% if r.gid %} · 组 {{r.gid[:8]}}{% endif %}{% if r.error %} · {{states.get(r.error,r.error)}}{% endif %}
+{% if r.existing %} · {{r.existing.topic}} · 当前 v{{r.existing.version}} · {{r.existing.value}}{% endif %}
+{% if r.state=='sensitive' %}
+<p>未保存原文。请从原来源单独取回并确认，只对本人可见。</p>
+<form method="post">{{item_fields('tr_sensitive',r)}}<input name="collection" value="个人" required aria-label="敏感记忆集合">
+<input name="topic" placeholder="主题" required><textarea name="value" required placeholder="重新提交单条偏好"></textarea>
+<label><input name="confirm" type="checkbox" value="yes" required>确认单独保存为敏感条目</label><button>仅本人保存</button></form>
+{% endif %}</div>
+{% endfor %}
+</details>
+{% if preview.results %}
+<h2>已提交的组</h2>
+{% for r in preview.results %}
+<p class="rule">{{r.group[:8]}} · {{r.topic}} · {{states.get(r.status,r.status)}} v{{r.version}} · {{r.id}}
+{% if r.effective %}<br>当前 v{{r.current_version}} · {{r.value}}{% else %} · 当前未生效{% endif %}</p>
+{% endfor %}
+<p class="sub">可在<a href="/?tab=memory">个人记忆</a>核对并撤回未再更改的组。</p>
+{% endif %}
+{% if preview.groups %}
+<h2>核对 {{preview.groups|length}} 组</h2>
+<p>同一连接可能由多台设备共用。新条目默认仅本人可见。已有条目保留原有权限，单条设置优先。</p>
+{% if preview.related %}
+<details><summary>可能有关的主题 · 仅提示，不自动合并</summary>
+<p class="sub">如确定为同一条，可在下方将主题改成一致，另把原称呼填入别名。可按相同方法补充未识别的关联。</p>
+{% for suggestion in preview.related %}<p>{{suggestion}}</p>{% endfor %}</details>
+{% endif %}
+{% set ready=preview.groups|selectattr('status','in',['ready','duplicate'])|list %}
+{% if ready %}
+<form class="box" method="post">{{batch_fields('import')}}
+{% for g in ready %}<input type="hidden" name="reviewed" value="{{g.id}}.{{g.revision}}">{% endfor %}
+<label><input type="checkbox" name="share" value="yes">对这批新增项确认使用各组列出的集合授权</label>
+<button>采用已解决的 {{ready|length}} 组</button></form>
+{% endif %}
+{% for g in preview.groups %}
+{% if g.status=='deferred' %}<details><summary>已暂缓 · {{g.topic}}{% if g.until %} · {{g.until|stamp}} 复核{% endif %}</summary>{% endif %}
+<section class="box"><div class="line apart"><h3>{{g.collection}} / {{g.topic}}{% if g.scene %} · {{g.scene}}{% endif %}</h3><span class="pill">{{states[g.status]}}</span></div>
+<p class="sub">{{g.id[:8]}} · {{g.reason}} {% if g.status in ('analyzing','unreviewed') %}<a href="/?tab=organize">查看分析进度</a>{% endif %}</p>
+{% if g.suggestions %}
+{% set relations={'possible_alias':'可能同义','conflict':'可能冲突','exception':'可能是场景例外','split':'可能需要拆分','uncertain':'依据不足'} %}
+<p>{% for relation in g.suggestions %}<span class="pill">{{relations[relation]}}</span> {% endfor %}
+在<a href="/?tab=organize">语义整理</a>查看依据。选择「忽略此建议」后可重新预览，暂缓期间本组仍不提交。也可在下方改写、拆分或排除，再重新核对。</p>
+{% endif %}
+{% if g.current %}<p>现有值 · {{g.current.value}} (v{{g.current.version}})</p>{% endif %}
+{% if g.proposed %}<p>候选值 · {{g.proposed.value}}</p>{% endif %}
+{% if g.ambiguity %}<p class="sub">本地核对发现疑点，本组不整批采用。含糊的条目需先改写或排除，明确的选项可单独确认。</p>{% endif %}
+{{host_rules(g)}}
+{% for r in g.candidates %}
+<details><summary>{{r.source}} · 第 {{r.line}} 项 / {{r.part}} · {{r.value}}{% if r.clarify %} · 需改写{% endif %}</summary>
+{% if r.clarify %}<p>{{r.clarify}}</p>{% endif %}
+<p>{{r.topic}} · {{r.collection}}{% if r.aliases %} · 别名 {{r.aliases|join('、')}}{% endif %}</p>
+<p class="sub">表达时间 {{r.expressed_at or '未知'}} {{r.timezone}} · {{'本人原始表达，可比较' if r.interval else '无法可靠排序'}} · 取得 {{r.acquired|stamp}} · 收录 {{r.recorded|stamp}}</p>
+<form method="post">{{item_fields('tr_edit',r)}}
+<input name="source" value="{{r.source}}" required aria-label="来源">
+<input name="collection" value="{{r.collection}}" required aria-label="集合">
+<input name="topic" value="{{r.topic}}" required aria-label="主题">
+<textarea name="value" required aria-label="偏好">{{r.value}}</textarea>
+<input name="base" value="{{r.base}}" placeholder="通用主题" aria-label="通用主题">
+<input name="scene" value="{{r.scene}}" placeholder="适用条件" aria-label="适用条件">
+<input name="expires" value="{{r.expires or ''}}" type="number" placeholder="到期时间，Unix 秒" aria-label="到期时间">
+<textarea name="aliases" placeholder="每行一个确认的别名" aria-label="别名">{{r.aliases|join('\n')}}</textarea>
+<input name="expressed_at" value="{{r.expressed_at}}" placeholder="如 2026-12-15 或带时区时间" aria-label="本人表达时间">
+<input name="timezone" value="{{r.timezone}}" placeholder="时区，如 +08:00" aria-label="时区">
+<label><input name="time_basis" type="checkbox" value="owner" {% if r.time_basis=='owner' %}checked{% endif %}>有本人原始表达时间依据</label>
+<button name="action" value="edit">修改并重新预览</button><button name="action" value="split" class="quiet">保留原项并添加拆分项</button></form>
+<form method="post">{{item_fields('tr_edit',r)}}<small>仅记去向并清除该项正文</small>
+<button name="action" value="project" class="quiet">转项目处理</button><button name="action" value="service" class="quiet">留在原服务</button>
+<button name="action" value="exclude" class="danger">排除</button></form></details>
+{% endfor %}
+{% if g.status!='blocked' %}
+<form method="post">{{batch_fields('import')}}<input type="hidden" name="reviewed" value="{{g.id}}.{{g.revision}}">
+<select required name="choice" aria-label="处理 {{g.topic}}"><option value="">选择处理方式</option>
+{% if g.status in ('ready','duplicate') %}<option value="adopt">采用建议</option>{% endif %}
+{% if g.current %}<option value="current">保留现值</option>{% endif %}
+{% for r in g.candidates if not r.clarify %}<option value="{{r.id}}">采用 {{r.source}} 第 {{r.line}} 项 / {{r.part}} · {{r.value}}</option>{% endfor %}
+<option value="defer">暂缓</option></select>
+<label>暂缓至 <input name="until" type="date"></label><small>仅暂缓时使用。按本机零时复核，留空等新证据。</small>
+{% if not g.current %}
+{% if g.candidates|selectattr('legacy')|list %}<label><input type="checkbox" name="rebuild" value="yes">已核对共享范围，确认以新标识重建</label>{% endif %}
+{% if not g.private_only %}<label><input type="checkbox" name="share" value="yes">确认使用列出的集合授权</label>{% endif %}
+{% endif %}<button>确认本组</button></form>
+{% endif %}</section>{% if g.status=='deferred' %}</details>{% endif %}
+{% endfor %}
+{% endif %}
+{% if preview.groups or not preview.results %}
+<form method="post">{{batch_fields('tr_discard')}}<input type="hidden" name="revision" value="{{preview.revision}}">
+<label><input type="checkbox" required>清除未提交草稿并取消相关待发分析</label><button class="danger">丢弃草稿</button></form>
+{% endif %}
+{% endif %}

@@ -1,0 +1,120 @@
+{% macro audience(scope) -%}
+{% for hid,g in scope.items() %}
+<p class="sub">{{ g.name }} · {{ hid[:8] }} · {{ '单条设置' if g.exact else '集合继承' }}
+{% if not g.rights %} · 无权限{% endif %}
+{% for k,label in [('read','读取'),('update','更新'),('auto','自动保存')] if k in g.rights %} · {{ label }}{% endfor %}</p>
+{% else %}<p class="sub">当前没有有效连接</p>{% endfor %}
+{%- endmacro %}
+{% macro selection(q) -%}
+<input name="mid" value="{{ q.id }}" type="hidden"><input name="revision" value="{{ q.revision }}" type="hidden">
+{%- endmacro %}
+{% macro question(q) %}
+<section class="box">
+<h3>{{ q.topic }} 仍采用现值吗？</h3>
+<p>{{ q.value }}</p><small>{{ q.collection }} · v{{ q.version }} · {{ q.reason }}</small>
+{% if q.deferred %}<p class="sub">暂缓至 {{ q.until|stamp if q.until else '有新证据时' }}</p>{% endif %}
+<details><summary>查看当前共享范围</summary>{{ audience(q.sharing) }}</details>
+<form {% if memory_console %}action="/actions" {% endif %}method="post">{{ fields('mr_resolve') }}{{ selection(q) }}<button name="choice" value="keep">保留现值</button></form>
+{% for o in q.options %}
+<div class="rule space">
+<b>{{ o.topic }} · 待核对</b><p>{{ o.value }}</p>
+<small>{{ o.source }} · 基于 v{{ o.version }} · 提交于 {{ o.created|stamp }}</small>
+{% if o.clarify %}<p>{{o.clarify}}</p>
+{% else %}
+<form {% if memory_console %}action="/actions" {% endif %}method="post">{{ fields('mr_resolve') }}{{ selection(q) }}<input name="option" type="hidden" value="{{ o.id }}">
+<button name="choice" value="adopt" class="quiet">{{ '采用并确认为别名' if o.kind=='similar' else '采用这一项' }}</button>
+{% if o.kind=='similar' %}<button name="choice" value="separate" class="quiet">分开保留</button>{% endif %}</form>
+<form {% if memory_console %}action="/actions" {% endif %}method="post">{{ fields('mr_split_preview') }}{{ selection(q) }}<input name="option" type="hidden" value="{{ o.id }}">
+<input name="scene" placeholder="适用条件，如培训讲义" aria-label="适用条件" maxlength="128" required><button class="quiet">预览场景例外</button></form>
+{% endif %}
+</div>
+{% endfor %}
+<form {% if memory_console %}action="/actions" {% endif %}method="post">{{ fields('mr_resolve') }}{{ selection(q) }}<textarea name="value" placeholder="按本人的长期意愿改写" required></textarea><button class="quiet" name="choice" value="rewrite">采用改写</button></form>
+<form {% if memory_console %}action="/actions" {% endif %}method="post">{{ fields('mr_resolve') }}{{ selection(q) }}<label>暂缓至　<input type="date" name="until"></label>
+<button name="choice" value="defer" class="quiet">暂缓</button><small>按 UTC 日末计算，留空则有新证据再提示</small></form>
+</section>
+{% endmacro %}
+{% if merge_preview %}
+{% set p=merge_preview %}
+<section class="box"><h2>确认合并 · {{ p.first.collection }}</h2>
+<p><b>保留 {{ p.first.topic }}</b> · v{{ p.first.version }} · {{ p.first.value }}</p>
+<p>停用 {{ p.second.topic }} · v{{ p.second.version }} · {{ p.second.value }}</p>
+<p class="sub">旧条目的历史留存，旧标识无法再写入。下列连接可能由多台设备共用。</p>
+{{ audience(p.sharing) }}
+<form {% if memory_console %}action="/actions" {% endif %}method="post">{{ fields('mr_merge') }}<input type="hidden" name="mid" value="{{ p.mid }}"><input type="hidden" name="other" value="{{ p.other }}"><input type="hidden" name="revision" value="{{ p.revision }}">
+<label><input type="checkbox" name="alias" value="yes" checked>保留为别名 · {{ ([p.second.topic]+p.retired)|join('、') }}</label>
+<button>确认合并</button></form></section>
+{% endif %}
+{% if split_preview %}
+{% set p=split_preview %}
+<section class="box"><h2>预览场景例外 · {{ p.collection }}</h2>
+<p>{{ p.topic }} · {{ p.value }}</p><small>仅在明确提到条件时使用。沿用现值的单条限制。</small>
+{{ audience(p.sharing) }}
+<form {% if memory_console %}action="/actions" {% endif %}method="post">{{ fields('mr_resolve') }}
+{% for key in ['mid','revision','option','scene','check'] %}<input type="hidden" name="{{ key }}" value="{{ p[key] }}">{% endfor %}
+<button name="choice" value="split">确认新增例外</button></form></section>
+{% endif %}
+{% if undo_preview %}
+{% set p=undo_preview %}
+<section class="box"><h2>撤回预览 · {{ p.label }}</h2>
+{% if p.available %}
+<p class="sub">同一连接可能由多台设备共用。撤回保留当前权限限制，不恢复已撤销的授权。</p>
+{% for item in p.entries %}
+<div class="rule"><b>{{ item.topic }}</b> · {{ item.value }}
+{% if item.restored %}<p>恢复为 {{ item.restored.value }} · 来源 {{ item.restored.source }}</p>
+<p class="sub">别名 {{ item.restored.aliases|join('、') or '无' }} · 适用条件 {{ item.restored.scene or '通用' }}</p>{{ audience(item.sharing) }}
+{% else %}<p>停用新增条目，退出日常检索</p>{% endif %}</div>
+{% endfor %}
+<form {% if memory_console %}action="/actions" {% endif %}method="post">{{ fields('mr_undo') }}<input type="hidden" name="change" value="{{ p.id }}"><input type="hidden" name="revision" value="{{ p.revision }}"><button>确认撤回本组</button></form>
+{% else %}<p class="danger">{{ p.reason }} · 本组保持不变</p>{% endif %}
+</section>
+{% endif %}
+{% if review.pending %}<h2>待本人复核 · {{ review.pending|length }} 组</h2>
+<p class="sub">建议每周核对一次。未采用的提议仅本人可见，日常检索继续使用现值。</p>
+{% for q in review.pending %}{{ question(q) }}{% endfor %}{% endif %}
+{% if review.deferred %}<details><summary>已暂缓 · {{ review.deferred|length }} 组</summary>{% for q in review.deferred %}{{ question(q) }}{% endfor %}</details>{% endif %}
+{% if memories %}
+<details><summary>维护别名、适用场景与有效期</summary>
+<p class="sub">每行一个已确认的别名。场景例外须有独立条目，填写通用主题和明确的适用条件。修改后即对获准的连接生效。</p>
+{% for m in memories %}
+<details><summary>{{ m.collection }} · {{ m.topic }}{% if m.details.scene %} · {{ m.details.scene }}{% endif %}</summary>
+<p>{{ m.value }}</p>
+<form {% if memory_console %}action="/actions" {% endif %}method="post">{{ fields('mr_details') }}<input type="hidden" name="mid" value="{{ m.id }}"><input type="hidden" name="version" value="{{ m.version }}"><input type="hidden" name="revision" value="{{ m.details.revision }}">
+<textarea name="aliases" placeholder="别名，每行一个">{{ m.details.aliases|join('\n') }}</textarea>
+<label>通用主题　<input name="base" value="{{ m.details.base }}" maxlength="128"></label>
+<label>适用条件　<input name="scene" value="{{ m.details.scene }}" maxlength="128" placeholder="空白表示通用"></label>
+<label>截至 UTC 日末　<input type="date" name="date"></label>
+{% if m.details.expires %}<span>现有期限 {{ m.details.expires|stamp }}</span><label><input type="checkbox" name="clear" value="yes">取消期限</label>{% endif %}
+<button class="quiet">保存关系</button></form></details>
+{% endfor %}</details>
+{% if memories|length>1 %}
+<details><summary>合并重复记忆</summary>
+<p class="sub">请选择同一集合、同一场景和共享范围一致的两条普通记忆。先核对要保留的值。</p>
+<form {% if memory_console %}action="/actions" {% endif %}method="post">{{ fields('mr_merge_preview') }}
+{% for field,label in [('mid','保留'),('other','停用')] %}
+<label>{{ label }}　<select name="{{ field }}" required><option value="">选择一条</option>
+{% for m in memories if not m.sensitive %}<option value="{{ m.id }}">{{ m.collection }} · {{ m.topic }}</option>{% endfor %}</select></label>
+{% endfor %}<button class="quiet">预览合并</button></form></details>
+{% endif %}
+{% endif %}
+{% if review.undo %}
+<details><summary>整理记录与撤回</summary>
+{% for event in review.undo %}
+<form {% if memory_console %}action="/actions" {% endif %}method="post" class="rule">{{ fields('mr_undo_preview') }}<input type="hidden" name="change" value="{{ event.id }}">
+<b>{{ event.label }}</b> <small>{{ event.created|stamp }}</small>
+{% if event.available %}<button class="quiet">预览撤回</button>{% else %}<small>{{ event.reason }}</small>{% endif %}
+</form>
+{% endfor %}</details>
+{% endif %}
+{% if memory_console and review.inactive and not archive %}
+<form method="post" action="/actions#archive">{{fields('mem_archive')}}<button class="quiet">查看已停用或到期的记忆 · {{review.inactive|length}} 条</button></form>
+{% elif review.inactive %}
+<details {% if archive %}open id="archive"{% endif %}><summary>已停用或到期 · {{ review.inactive|length }} 条</summary>
+{% for m in review.inactive %}
+<div class="rule"><b>{{ m.topic }}</b> · {{ m.reason }} · v{{ m.version }}<p>{{ m.value }}</p>
+<details><summary>查看历史</summary>
+{% for r in history if r.memory==m.id %}<p>v{{ r.version }} · {{ r.changed|stamp }} · {{ r.source }}</p><p>{{ r.value }}</p>{% endfor %}
+</details>
+<form {% if memory_console %}action="/actions" {% endif %}method="post">{{ fields('mem_delete' if memory_console else 'delete') }}<input type="hidden" name="mid" value="{{ m.id }}"><input type="hidden" name="version" value="{{ m.version }}"><label><input type="checkbox" name="confirm" value="yes" required>同时清除全部历史版本</label><button class="danger">永久删除</button></form></div>
+{% endfor %}</details>
+{% endif %}

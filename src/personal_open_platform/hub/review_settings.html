@@ -1,0 +1,35 @@
+{% macro review_fields(s) %}
+{% if user is defined %}{{post('review_access',s.sid)}}{% else %}{{fields('review_access')}}<input type="hidden" name="target" value="{{s.sid}}">{% endif %}
+<input type="hidden" name="host" value="{{h.id}}">
+<input type="hidden" name="revision" value="{{s.revision}}">
+{% endmacro %}
+{% for s in h.reviews %}
+<details class="permission"><summary>知识库草案 · 对话确认 · {{s.label}} · {{s.records|selectattr('enabled')|list|length}} 项已开启</summary>
+<p>仅限 {{s.resource}} 的免费草案创建和续编（<code>kb.propose_update</code>），不会授权发布。每步单独确认。撤回后保留待审任务。</p>
+{% if s.provider %}
+<p>仅允许以上委托。请逐个核对 OpenAlong 原连接编号。知识库信任平台标明的来源连接，无法识别具体设备。</p>
+<p>当前契约版本 {{s.version}} · <code>{{s.contract}}</code></p>
+{% else %}
+<p>开启后，把连接编号填到知识库对应委托的授权页。双方授权均有效才可在对话中确认。</p>
+{% endif %}
+<p>卡片和客户端可提交选择，无法独立验证本人在场。<strong>允许 Agent 代传后，Agent 即使没有询问你，也能自行批准或拒绝。</strong>两端都要另行开启代传。</p>
+{% for r in s.records + ([none] if s.provider or not s.records else []) %}
+{% if r %}<p>连接编号 <code>{{r.ref}}</code> · {{'允许 Agent 代传' if r.relay else '仅卡片或客户端直接回传' if r.enabled else '已关闭'}}</p>
+{% elif s.provider %}<p>添加来源连接</p>{% endif %}
+<form method="post" action="{{'/actions' if user is defined else '/'}}">{{review_fields(s)}}
+{% if s.provider %}
+{% if r %}<input type="hidden" name="reference" value="{{r.ref}}">
+{% else %}<label>平台连接编号 <input required name="reference" pattern="[0-9a-f]{32}" size="34" autocomplete="off"></label>{% endif %}
+<label class="check"><input required type="checkbox" name="no_fee" value="yes">已核实本版知识库草案无额外费用</label>
+{% endif %}
+<label class="check"><input type="checkbox" name="relay" value="yes" {% if r and r.relay %}checked{% endif %}>允许 Agent 代传</label>
+<button name="mode" value="enable">{{'更新对话确认方式' if r and r.enabled else '开启对话确认'}}</button>
+</form>
+{% if r and r.enabled %}
+<form method="post" action="{{'/actions' if user is defined else '/'}}">{{review_fields(s)}}
+{% if s.provider %}<input type="hidden" name="reference" value="{{r.ref}}">{% endif %}
+<button class="danger" name="mode" value="disable">撤回此连接的对话确认许可</button></form>
+{% endif %}
+{% endfor %}
+</details>
+{% endfor %}

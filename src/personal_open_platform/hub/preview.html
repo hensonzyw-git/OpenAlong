@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<style>
+body{margin:0;font:14px system-ui;color:inherit}figure{margin:0 auto;max-width:480px}
+img{display:block;width:100%;max-height:480px;object-fit:contain;border-radius:14px}figcaption{padding:8px 0}
+</style>
+<figure><img hidden alt="已授权的衣物预览"><figcaption>等待衣橱返回预览</figcaption></figure>
+<script>
+const photo=document.querySelector("img"), caption=document.querySelector("figcaption")
+const send=msg=>parent.postMessage({jsonrpc:"2.0",...msg},"*")
+addEventListener("message",event=>{
+  if (event.source!==parent || event.data?.jsonrpc!=="2.0") return
+  const {id,method,result,params}=event.data
+  if(id===1 && result) send({method:"ui/notifications/initialized",params:{}})
+  if (method!=="ui/notifications/tool-result") return
+  const jpeg=params?.content?.find(block=>block.type==="image" && block.mimeType==="image/jpeg")
+  photo.removeAttribute("src")
+  photo.hidden=true
+  if (params.isError || !jpeg || typeof jpeg.data!=="string" || jpeg.data.length>204800) {
+    caption.textContent="未取得获准的图片"
+    return
+  }
+  photo.src="data:image/jpeg;base64,"+jpeg.data
+  photo.hidden=false
+  caption.textContent="衣橱 · 仅显示本次返回的预览"
+})
+send({id:1,method:"ui/initialize",params:{protocolVersion:"2026-01-26",appInfo:{name:"Wardrobe preview",version:"1.0.0"},appCapabilities:{}}})
+</script></html>

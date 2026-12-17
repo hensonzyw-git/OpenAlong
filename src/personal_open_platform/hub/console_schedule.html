@@ -1,0 +1,41 @@
+{% set active_plan=model_plan.id if model_plan else rule_plan.revision if rule_plan else '' %}
+<details id="schedule"><summary>持续整理 · {{'规则和模型' if model_plan else '仅平台规则' if rule_plan else '未开启'}}</summary>
+{% if active_plan %}
+<p>{% if (model_plan or rule_plan).due %}下次检查 {{(model_plan or rule_plan).due|stamp}}。{% else %}请查看下方的整理进度。{% endif %}关闭后仍可使用已保存的记忆和普通版本保护。</p>
+{% if rule_plan %}
+<p>按规则检查 {{rule_plan.groups|join('、')}}。{% if rule_plan.checked %}上次于 {{rule_plan.checked|stamp}} 检查，当时有 {{rule_plan.unresolved}} 项待复核。{% endif %}</p>
+{% else %}
+<p>已选 {{model_plan.count}} 条。{% if model_plan.future %}包含「{{model_plan.groups|join('、')}}」未来新增的合格普通偏好。{% else %}不包含未来新增项。{% endif %}</p>
+{% endif %}
+<form method="post" action="/actions">{{post('mem_stop')}}{{field('plan',active_plan)}}
+{{consent('停止本周期计划和后续发送，作废相应建议。已发请求可能产生费用。')}}<button class="secondary">关闭持续整理</button></form>
+{% else %}<p>开启后七天首次检查。没有新增问题时不再提醒。</p>{% endif %}
+<details><summary>仅用平台规则</summary>
+<form method="post" action="/actions">{{post('mem_rule')}}{{field('plan',active_plan)}}
+<p>检查未解决的版本和场景分歧，不向模型发送内容。</p>
+{% for c in ordinary_groups %}{{check('groups',c,c,rule_plan and c in rule_plan.groups)}}{% endfor %}
+{{consent('对所选集合每周按规则复核' ~ ('，同时关闭周期外发并作废该周期的建议' if model_plan else ''))}}
+<button>使用平台规则</button></form></details>
+{% if ai_ready %}
+<details><summary>让 DeepSeek 协助识别不同说法</summary>
+<form method="post" action="/actions">{{post('ai_preview')}}
+<p>每周只比较未覆盖或已变化的内容。勾选集合或下方的个别条目。草稿需在迁入时另行授权。</p>
+{% for c in ordinary_groups %}{{check('collections',c,'集合 · '~c)}}{% endfor %}
+<label class="check"><input type="checkbox" name="future" value="yes">包含所选集合未来新增的合格普通偏好，届时不逐条预览</label>
+<small>不勾选将只跟踪现有内容和更正，无法发现其他新增偏好与它们的语义冲突。</small>
+<details><summary>单独选择或排除</summary>
+{% for m in memories if not m.sensitive %}<div class="wrap">{{check('ids','m:'~m.id,m.collection~' / '~m.topic)}}{{check('exclude','m:'~m.id,'排除此条')}}</div>{% endfor %}
+</details>
+{{monthly()}}
+{% if ai_runs %}<label class="check"><input type="checkbox" name="retry_unreviewed" value="yes">一并预览已结清的失败项，确认重试会再次收费</label>{% endif %}
+<button>预览范围和费用</button></form></details>
+{% else %}<p>此账号当前没有可用的模型计费配置，仍可使用平台规则。</p>{% endif %}
+{% if ai_cap %}
+<details><summary>费用与月上限</summary>
+{{monthly()}}
+{% if ai_ready %}<form action="/actions" method="post">{{post('ai_monthly')}}{{field('old',ai_cap)}}
+<label>新月上限（元）<input type="number" min="0.000001" step="0.000001" name="monthly" required></label>
+{{consent('确认调整一次迁移和持续整理共用的月度额度')}}<button>修改月上限</button></form>{% endif %}
+</details>
+{% endif %}
+</details>

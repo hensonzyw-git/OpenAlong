@@ -1,0 +1,104 @@
+{% macro yuan(x) %}¥{{"%.6f"|format(x/1000000)}}{% endmacro %}
+{% set labels={'open':'等待处理','active':'已授权','done':'已结束','ok':'已完成','partial':'部分完成','failed_requeued':'失败项已另行发起','some_stale':'部分材料已失效','restored':'副本已停用','revoked':'已停用','sending':'已进入发送阶段','pending':'尚未发送','cancelled':'已取消','stale':'结果已作废','rate_limited':'服务限流','invalid_output':'结果未通过校验','unknown':'费用待核对','usage_mismatch':'用量不符','budget':'额度不足','expired':'处理超时','auth_failed':'鉴权失败','insufficient_balance':'余额不足','settled':'已结清','service_error':'服务异常','billing_mismatch':'账单存在差异'} %}
+{% macro status(x) %}{{labels.get(x,x)}}{% endmacro %}
+{% macro limits() %}
+<label>本批上限（元）<input required type="number" name="cap" min="0.000001" step="0.000001"></label>
+<label>共用月上限（元）<input required type="number" name="monthly" min="0.000001" step="0.000001" {% if ai_cap %}value="{{'%.6f'|format(ai_cap/1000000)}}"{% endif %}></label>
+<label><input type="checkbox" name="retry_unreviewed" value="yes">重试所选范围内已结清费用但仍无有效结果的比较。确认授权后重新发送可能再次收费。</label>
+<button>预览范围和费用</button>
+{% endmacro %}
+{% macro select_old(weekly=false) %}
+{% for m in memories if not m.sensitive %}
+<div class="rule"><label><input type="checkbox" name="ids" value="m:{{m.id}}">{{m.collection}} / {{m.topic}} · v{{m.version}}</label>
+{% if weekly %}<label><input type="checkbox" name="exclude" value="m:{{m.id}}">排除此条</label>{% endif %}</div>
+{% endfor %}
+{% endmacro %}
+<p class="sub">DeepSeek · {{ai_model}}　{% if ai_ready %}计费账号 {{ai_account}} · 仅按下方授权处理{% else %}未接通或费率待复核，暂停发送。本地迁移、检索和本人复核仍可用。{% endif %}</p>
+{% if ai_paused %}<p class="notice">费用尚待核对，已暂停两类授权的新发送。请在下方核对账单。</p>{% endif %}
+{% if ai_error %}<p class="notice">后台检查未完成 · {{ai_error}}</p>{% endif %}
+{% if ai_cap %}<div class="box line apart"><b>本月已结与预留 {{yuan(ai_spent)}}</b>共用月上限 {{yuan(ai_cap)}} · 人民币，按北京时间计月</div>{% endif %}
+{% if quote %}
+<section class="box"><h2>确认{{'仅分析所选批次' if quote.payload.batch else '每七天持续整理'}}</h2>
+<p>按每百万 token 输入 {{ai_input_price}} 元、输出 {{ai_output_price}} 元预留。当前费率到北京时间 {{ai_rate_end}} 停用，届时须复核。</p>
+<p>授权下列普通偏好片段及适用条件。仅在本次请求内编号，不附设备、来源、时间或真实标识。</p>
+{% for x in quote['items'] %}<p class="rule"><b>{{x.topic}}</b>　{{x.value}} {% if x.scene %}· {{x.scene}}{% endif %}</p>{% endfor %}
+{% if quote.duplicates %}<p>已折叠 {{quote.duplicates}} 条重复材料，各自的出处仅在本地保留。</p>{% endif %}
+{% if quote.retry_count %}<p class="notice">本次包含 {{quote.retry_count}} 项重试比较。确认后，{{'本批分析' if quote.payload.batch else '下次每周整理'}}将按预算重新发送仍符合条件的材料，可能再次收费。</p>{% endif %}
+{% if quote.unreviewed %}<p class="notice">有 {{quote.unreviewed}} 项比较已有请求但尚无有效结果，本次不重发。若需重试，请先核对下方原请求及费用，再勾选重试并重新预览。替换授权后原请求不能继续。</p>{% endif %}
+{% if quote.oversize %}<p class="notice">有 {{quote.oversize}} 项比较超出单次请求大小，不能发送，请单独核对或缩短材料后重新预览。</p>{% endif %}
+<p>另有 {{quote.local}} 条仅在本地处理。按当前材料预计 {{quote.requests}} 次请求，预留约 {{yuan(quote.reserve)}}，预算可覆盖 {{quote.covered}} 次。未覆盖的部分仍待核对。</p>
+<p>本批上限 {{yuan(quote.payload.cap)}}，两类授权共同的月上限将设为 {{yuan(quote.payload.monthly)}}。实际扣费以服务商账单为准。</p>
+{% if not quote.payload.batch %}<p>后续更正按新版本分析。{% if quote.payload.selection.future %}包含集合「{{quote.payload.selection.collections|join('、')}}」未来新增的合格普通偏好，届时不会逐条询问。{% else %}不纳入未来新增项。{% endif %}</p>{% endif %}
+<p>确认后替换同一用途及批次的旧授权。已发请求无法撤回。请先核对账号适用的<a href="https://cdn.deepseek.com/policies/zh-CN/deepseek-open-platform-privacy-policy.html" rel="noreferrer">开放平台隐私政策</a>，在未另行约定时，经处理的输入输出可能用于训练和改进。</p>
+<form method="post">{{fields('ai_confirm')}}<input type="hidden" name="selection" value="{{quote.payload|tojson|forceescape}}"><input type="hidden" name="proof" value="{{quote.proof}}"><label><input type="checkbox" required name="confirmed" value="yes">同意上述发送范围和费用</label><button>确认{{'本批分析' if quote.payload.batch else '持续整理'}}</button><a href="/?tab=organize">取消</a></form></section>
+{% endif %}
+{% if ai_ready %}
+<div class="grid">
+<details><summary>只分析一次迁移</summary>
+<p>选择私有草稿，另选允许比较的旧条目。不会自动迁入或延续到下一批。</p>
+{% for b in batches if b.drafts %}
+<form class="box" method="post">{{fields('ai_preview')}}<input type="hidden" name="batch" value="{{b.id}}">
+<b>{{b.created|stamp}} · {{b.id[:8]}}</b>
+{% for d in b.drafts %}<label><input type="checkbox" name="ids" value="d:{{d.id}}">{{d.topic}} · {{d.value}}</label>{% endfor %}
+<details><summary>可选的旧条目</summary>{{select_old()}}</details>{{limits()}}</form>
+{% else %}<p class="empty">没有可分析的草稿。请先在<a href="/?tab=transfer">记忆迁移</a>预览材料。</p>{% endfor %}
+</details>
+<details><summary>每周整理已选偏好</summary>
+<p>首次在七天后到期。选择整个集合或个别条目，排除项始终优先。</p>
+<form method="post">{{fields('ai_preview')}}
+{% for g in memories|rejectattr('sensitive')|groupby('collection') %}
+<label><input type="checkbox" name="collections" value="{{g.grouper}}">集合 · {{g.grouper}}</label>
+{% endfor %}
+<label><input type="checkbox" name="future" value="yes">包括所选集合未来新增的普通偏好，届时不逐条预览</label>
+<div>{{select_old(true)}}</div>{{limits()}}</form></details>
+</div>
+{% endif %}
+<h2>授权与下一次整理</h2>
+{% for s in ai_scopes if s.enabled or s.state=='done' %}
+<div class="box"><div class="line apart"><b>{{'本批 · '+s.batch[:8] if s.batch else '持续整理'}} · {{status(s.state)}}</b><span>{{s.count}} 项 · {{s.account}} · 每批 {{yuan(s.cap)}}</span></div>
+{% if s.enabled %}<p>下次检查 {{s.due|stamp if s.due else '已入队或暂停'}} {% if s.future %} · 自动纳入新项 {{s.groups|join('、')}}{% endif %}</p>{% endif %}
+<form method="post">{{fields('ai_stop')}}<input type="hidden" name="scope" value="{{s.id}}"><button class="danger">{{'停止后续发送并作废建议' if s.enabled else '作废本批建议'}}</button></form></div>
+{% else %}<p class="empty">尚未授权发送。迁移和日常保存可继续使用。</p>{% endfor %}
+<h2>待本人判断</h2>
+{% set why={'possible_alias':'可能同义，可核对后合并或确认别名','conflict':'可能冲突，请核对场景和本人表达时间','exception':'可能为独立场景，建议保留通用规则','split':'可能包含多条规则，建议分别处理','uncertain':'依据不足，建议保留现有做法'} %}
+{% for a in ai_advice %}
+<details {% if not a.deferred %}open{% endif %}><summary>{{'已暂缓 · ' if a.deferred else ''}}{{why[a.relation]}}</summary>
+{% for v in a['items'] %}<p><b>{{v.topic}}</b>　{{v.value}} {{v.scene}}</p>{% endfor %}
+{% if a.rule_reason %}<p>本地复核 · {{a.rule_reason}}</p>{% endif %}
+<p>依据　{{a.quotes|join(' / ')}} {{a.condition}}</p>
+{% if a.batch %}
+<form method="post">{{fields('tr_open')}}<input type="hidden" name="batch" value="{{a.batch}}"><button class="quiet">核对、改写或拆分本批草稿 · {{a.batch[:8]}}</button></form>
+{% else %}
+{% if a.relation in ('possible_alias','conflict') and a['items'][0].scene == a['items'][1].scene %}
+{% for v in a['items'] %}
+<form method="post">{{fields('mr_merge_preview')}}<input type="hidden" name="mid" value="{{v.key[2:]}}"><input type="hidden" name="other" value="{{a['items'][1-loop.index0].key[2:]}}"><button class="quiet">预览合并，保留「{{v.topic}}」</button></form>
+{% endfor %}
+{% endif %}
+<a href="/?tab=memory">核对更正、别名或适用场景</a>
+{% endif %}
+<form method="post">{{fields('ai_advice')}}<input type="hidden" name="advice" value="{{a.id}}">
+<button name="choice" value="keep">{{'忽略此建议，按原草稿重新预览' if a.batch else '保留现状'}}</button>
+{% if a.deferred %}<button name="choice" value="open" class="quiet">恢复提示</button>
+{% else %}<button name="choice" value="defer" class="quiet">暂缓</button><label><input type="checkbox" name="later" value="yes">一周后再提示</label>{% endif %}</form>
+</details>{% else %}<p class="sub">目前没有有效建议。请同时核对未分析的部分。</p>{% endfor %}
+<h2>进度与账单核对</h2>
+{% for r in ai_runs %}
+<details {% if r.state not in ('done','cancelled') %}open{% endif %}><summary>{{r.created|stamp}} · {{'本批 '+r.batch[:8] if r.batch else '每周'}} · {{status(r.state)}} · 共 {{r.total}} 次请求 · 完整通过 {{r.complete or 0}} 次{% if r.partial %} · 部分通过 {{r.partial}} 次{% endif %} · {{r.unrelated}} 项比较未提出建议{% if r.skipped %} · 另有 {{r.skipped}} 项未进入比较{% endif %}</summary>
+{% if ai_ready and r.remaining and r.active and r.state not in ('open','done','cancelled') %}
+<form method="post">{{fields('ai_continue')}}<input type="hidden" name="run" value="{{r.id}}"><label><input type="checkbox" required name="confirmed" value="yes">按原上限继续尚未发送的部分</label><button>继续</button></form>{% endif %}
+{% for t in ai_tasks if t.run==r.id %}
+<div class="rule"><p>{{t.started|stamp}} · {{t.id[:8]}} · {{status(t.state)}} {% if t.problem %}· {{status(t.problem)}}{% endif %} · 预留 {{yuan(t.reserved)}} {% if t.cost is not none %} · 已计 {{yuan(t.cost)}}{% endif %}</p>
+{% if t.state=='partial' and t.refs %}
+<p>通过校验 {{t.verified}} 项{% if t.failed %} · 未通过 {{t.failed}} 项，未作判断{% endif %}{% if t.stale %} · {{t.stale}} 项已失效，重试时跳过{% endif %}</p>
+{% if t.failed %}<details><summary>查看未通过的比较</summary><ul>{% for item in t.failed_items %}<li>{{item}}</li>{% endfor %}</ul></details>{% endif %}
+{% endif %}
+{% if t.usage %}<small>用量 {{t.usage}}</small>{% endif %}
+{% if t.state in ('unknown','usage_mismatch') or t.problem=='billing_mismatch' %}
+<form method="post">{{fields('ai_settle')}}<input type="hidden" name="task" value="{{t.id}}"><label>实际扣费（元）<input required name="cost" type="number" min="0" step="0.000001" placeholder="未扣费请填 0"></label><label><input type="checkbox" required name="verified" value="yes">已核对账单</label><button>仅结清费用</button></form>
+{% elif ai_ready and r.active and r.state not in ('open','done','cancelled') and t.state=='partial' and t.failed and t.refs %}
+<form method="post">{{fields('ai_continue')}}<input type="hidden" name="run" value="{{r.id}}"><input type="hidden" name="retry" value="{{t.id}}"><label><input type="checkbox" required name="confirmed" value="yes">只重试未通过的 {{t.failed}} 项比较并继续本批，可能再次扣费</label><button>重试失败项</button></form>
+{% elif ai_ready and r.active and r.state not in ('open','done','cancelled') and t.state in ('expired','invalid_output','settled','service_error','rate_limited','auth_failed','insufficient_balance') and t.refs %}
+<form method="post">{{fields('ai_continue')}}<input type="hidden" name="run" value="{{r.id}}"><input type="hidden" name="retry" value="{{t.id}}"><label><input type="checkbox" required name="confirmed" value="yes">重新分析本次失败项并继续本批，可能再次扣费</label><button>重新发起</button></form>
+{% endif %}</div>
+{% endfor %}
+</details>{% else %}<p class="sub">暂无分析记录。刷新页面不会发起新的模型请求。</p>{% endfor %}

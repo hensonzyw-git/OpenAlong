@@ -1,0 +1,184 @@
+{% set states={
+  'ready':'可新增','duplicate':'与现值相同','overwrite':'建议保留现值','conflict':'有分歧','rebuild':'需单独重建','blocked':'需核对','deferred':'已暂缓',
+  'analyzing':'等待分析','unreviewed':'分析未完成','pending':'尚未采用','sensitive':'须单独提交','transient':'临时或意图未确认','secret_rejected':'已拒收秘密',
+  'unknown':'数量未知','invalid_input':'内容格式无效','invalid_aliases':'别名无效','invalid_scene':'场景无效','invalid_bundle':'副本格式无效',
+  'merged':'已合并','added':'已新增','updated':'已更正','retained':'保留已选内容','reused':'沿用上次结果','project':'留给项目处理','service':'留在原服务','exclude':'已排除',
+  'failed':'提交失败','undone':'已撤回','saved':'已保存','unchanged':'版本未变','stale_preview':'预览已过期，请重新核对','group_failed':'本组未写入',
+  'name_conflict':'名称已被占用','owner_confirmation_required':'需单独确认','invalid_selection':'请选择要采用的内容','invalid_time':'请核对时间'
+} %}
+{% macro batch(op) %}{{post(op)}}{{field("batch",migration.id if migration else "")}}{% endmacro %}
+{% macro item(op,r) %}{{batch(op)}}{{field("item",r.id)}}{{field("revision",r.revision)}}{% endmacro %}
+{% macro rights(connections) %}
+{% for h in connections %}
+<p>{{h.name}} · {% for k in h.rights %}{{memory_rights.get(k,k)}} {% else %}无权限{% endfor %}{{' · 单条设置' if h.exact else ''}}</p>
+{% else %}<p>当前没有有效连接。</p>{% endfor %}
+{% endmacro %}
+{% macro evidence(r) %}
+<details><summary>{{r.source}} · 第 {{r.line}} 项{% if r.part>1 %}（拆分 {{r.part}}）{% endif %} · {{r.value}}{% if r.clarify %} · 需改写{% endif %}</summary>
+{% if r.clarify %}<p>{{r.clarify}}</p>{% endif %}
+<small>本人表达 {{r.expressed_at or '未知'}} {{r.timezone}} · {{'可比较先后' if r.interval else '无法可靠排序'}} · 取得 {{r.acquired|stamp}} · 收录 {{r.recorded|stamp}}</small>
+<form method="post" action="/actions#transfer">{{item('tr_edit',r)}}
+<label>来源<input name="source" value="{{r.source}}" required></label>
+<div class="grid"><label>集合<input name="collection" value="{{r.collection}}" required></label><label>主题<input name="topic" value="{{r.topic}}" required></label></div>
+<label>偏好<textarea name="value" required>{{r.value}}</textarea></label>
+<div class="grid"><label>通用主题<input name="base" value="{{r.base}}"></label><label>适用条件<input name="scene" value="{{r.scene}}" placeholder="留空表示通用"></label></div>
+<label>确认的别名，每行一个<textarea name="aliases">{{r.aliases|join('\n')}}</textarea></label>
+<details><summary>表达时间和有效期</summary>
+<div class="grid"><label>表达时间<input name="expressed_at" value="{{r.expressed_at}}" placeholder="年-月-日"></label><label>时区<input name="timezone" value="{{r.timezone}}" placeholder="+08:00"></label></div>
+{{check("time_basis","owner","有本人原始表达时间依据",r.time_basis=='owner')}}
+{% if r.expires %}到期 {{r.expires|stamp}}{{check('clear','yes','移除期限')}}{% endif %}
+<label>有效至（UTC，留空不变）<input name="date" type="date"></label></details>
+<div class="wrap"><button name="action" value="edit">修改并重新核对</button><button name="action" value="split" class="secondary">保留原项，另加拆分项</button></div></form>
+<form method="post" action="/actions#transfer">{{item('tr_edit',r)}}<small>下列操作清除该项草稿正文，保留去向。项目和业务材料请在对应入口另行处理。</small>
+<div class="wrap"><button name="action" value="project" class="secondary">留给项目处理</button><button name="action" value="service" class="secondary">留在原服务</button><button name="action" value="exclude" class="danger">排除</button></div></form>
+</details>
+{% endmacro %}
+
+{% if migration %}<article>{% endif %}
+<details id="transfer" {% if migration or migration_pending %}open{% endif %}><summary>迁入记忆{% if batches %}<small>继续核对或查看结果</small>{% endif %}</summary>
+{% if batches %}
+<form method="post" action="/actions#transfer" class="inline">{{post("tr_open")}}
+<select name="batch" aria-label="迁入记录">{% for b in batches|sort(attribute="pending",reverse=true) %}
+<option value="{{b.id}}" {% if migration and b.id==migration.id %}selected{% endif %}>{{b.first_source or '已处理'}} · {{b.created|stamp}} · {{b.pending}} 项待处理</option>{% endfor %}</select>
+<button class="secondary">打开记录</button>{% if migration %}<a href="/console/memory#transfer">另起一份</a>{% endif %}</form>
+{% endif %}
+{% if not migration or not migration.results %}
+<details {% if not migration %}open{% endif %}><summary>{{'补入其他来源，一起核对' if migration else '粘贴文字或上传副本'}}</summary>
+<p>预览仅本人可见。不会改变现有记忆、共享或发送给模型。每次最多 1 MB、500 项。未指定集合时沿用副本或放入「个人」。</p>
+<form method="post" enctype="multipart/form-data" action="/actions/transfer#transfer">{{batch("tr_stage")}}{{field("format","lines")}}
+<label>每行一条，可用「主题｜偏好」<textarea name="bundle" rows="3" required placeholder="会议纪要｜先列结论，再写行动项"></textarea></label>
+<div class="grid"><label>来源<input name="source" placeholder="例如电脑 B 摘录" required></label><label>目标集合<input name="collection" placeholder="个人"></label></div>
+<button>预览文字</button></form>
+<details><summary>使用 JSON 副本</summary>
+<form method="post" enctype="multipart/form-data" action="/actions/transfer#transfer">{{batch("tr_stage")}}{{field("format","json")}}
+<label>选择文件<input type="file" name="file" accept=".json,application/json"></label>
+<label>或粘贴 JSON 数组、pop.memory/1、pop.memory/2<textarea name="bundle" placeholder='[{"topic":"行程","value":"留半天自由活动"}]'></textarea></label>
+<div class="grid"><label>来源<input name="source" placeholder="直接导出、本人摘录或留空沿用原标签"></label><label>目标集合<input name="collection" placeholder="沿用副本"></label></div>
+<button>预览 JSON</button></form></details>
+<details><summary>暂时拿不到某份材料</summary>
+<form action="/actions#transfer" method="post" class="inline">{{batch("tr_stage")}}{{field("format","missing")}}
+<input name="source" required placeholder="缺少的来源" aria-label="缺少的来源"><button class="secondary">记为数量未知</button></form></details>
+</details>
+{% endif %}
+{% if migration %}
+{% set ready=migration.groups|selectattr('status','in',['ready','duplicate'])|list %}
+{% set fresh=ready|selectattr('status','equalto','ready')|list %}
+{% set waiting=migration.groups|selectattr('status','in',['deferred','analyzing'])|list %}
+{% set linked=migration.groups|selectattr('suggestions','defined')|list %}
+{% if report %}
+<div role="status">
+{% for state in ('saved','unchanged','deferred') %}{% set count=report|selectattr('status','equalto',state)|list|length %}
+{% if count %}<span class="chip">{{states[state]}} {{count}} 组</span>{% endif %}{% endfor %}
+{% for r in report if r.status not in ('saved','unchanged','deferred') %}
+{% set problem=migration.groups|selectattr('id','equalto',r.group)|first %}
+<p class="warn">{{problem.topic if problem else '该组'}} · {{states.get(r.status,'未写入，请核对后重试')}}</p>
+{% endfor %}</div>
+{% endif %}
+{% if migration.groups %}
+<h3>{{fresh|length}} 组可新增，{{ready|length - fresh|length}} 组已在使用，{{migration.groups|length - ready|length - waiting|length - linked|length}} 组需要你决定</h3>
+{% if waiting %}<p>另有 {{waiting|length}} 组已暂缓或正在分析。</p>{% endif %}
+{% if linked %}<p>{{linked|length}} 组关联到<a href="#advice">整理建议</a>，先不一起采用。</p>{% endif %}
+{% endif %}
+<details {% if not migration.groups and not migration.results %}open{% endif %}><summary>来源与去向 · {{migration.rows|length}} 项记录</summary>
+{% for s in migration.sources %}
+<section><strong>{{s.source}}</strong>{% if s.originals %} · 原始 {{s.originals}} 项，拆分后 {{s.parts}} 项{% endif %}
+<div class="wrap">{% for state,count in s.counts.items() %}<span class="chip">{{states.get(state,'未收录')}} {{count}}</span>{% endfor %}</div></section>
+{% endfor %}
+{% for r in migration.rows %}
+<div class="row">{{r.source}}{% if r.line %} · 第 {{r.line}} 项 / {{r.part}}{% endif %} · {{states.get(r.state,'未收录')}}{% if r.error %} · {{states.get(r.error,'请重新核对')}}{% endif %}
+{% if r.existing %} · {{r.existing.topic}} · v{{r.existing.version}} · {{r.existing.value}}{% endif %}</div>
+{% if r.state=='unknown' %}
+<form method="post" action="/actions#transfer">{{item('tr_edit',r)}}<button name="action" value="exclude" class="secondary">本人排除此来源</button></form>
+{% elif r.state=='sensitive' %}
+<p>疑似敏感内容未保留原文。确需保存请单独重新提交，只对本人可见。</p>
+<form method="post" action="/actions#transfer">{{item("tr_sensitive",r)}}
+<label>集合<input name="collection" value="个人" required></label><label>主题<input name="topic" required></label><label>内容<textarea name="value" required></textarea></label>
+<label class="check"><input name="confirm" type="checkbox" value="yes" required>确认保存单条敏感记忆</label><button>仅本人保存</button></form>
+{% endif %}{% endfor %}</details>
+{% if migration.results %}
+<details><summary>已处理 {{migration.results|length}} 组 · 查看现值、共享与撤回</summary>
+{% for r in migration.results %}
+<section><strong>{{r.topic}}</strong> · {{states.get(r.status,'已处理')}} v{{r.version}}
+{% if r.effective %}<p>当前 v{{r.current_version}} · {{r.value}}</p>{{rights(r.hosts)}}{% else %}<p>当前未生效。</p>{% endif %}
+{% if r.change and r.status!='undone' %}<form method="post" action="/actions">{{post("mr_undo_preview")}}{{field("change",r.change)}}<button class="secondary">查看撤回影响</button></form>{% endif %}
+</section>{% endfor %}</details>
+{% endif %}
+{% if migration.groups %}
+{% set analysis=ai_scopes|selectattr('batch','equalto',migration.id)|first %}
+{% if analysis and analysis.state in ('active','done') %}{% set spec=analysis.selection|decode %}
+<p>最近授权的比较范围含 {{spec.get('ids',[])|select('in',migration.old or {})|list|length}} 条当前可比较的旧记忆。未纳入的旧记忆仅按平台规则核对。</p>
+{% endif %}
+{% if ai_ready and migration.drafts %}
+<details><summary>用 DeepSeek Flash 补充核对 <small>可选，先看范围和费用</small></summary>
+<p>为识别用词完全不同的偏好，平台会找出同一集合、可见范围相同的旧记忆。可以排除个别内容。不同范围分开比较。</p>
+{% set omitted=(migration.rows|selectattr("state","equalto","pending")|list|length) - (migration.drafts|length) %}
+{% if omitted %}<p>另有 {{omitted}} 条草稿因文本、有效期或权限限制暂不进入模型范围，仍可在平台内核对。</p>{% endif %}
+<form method="post" action="/actions/transfer" enctype="multipart/form-data">{{batch("tr_quote")}}
+{% for label,items in [('草稿',migration.drafts),('旧记忆',migration.old)] %}
+<details><summary>{{label}} {{items|length}} 条 · 选择要排除的内容</summary>
+{% for key,v in items.items() %}{{check('exclude',key,'排除 ' ~ v.collection ~ ' / ' ~ v.content.topic ~ (' · ' ~ v.content.scene if v.content.scene else '') ~ ' · ' ~ v.content.value)}}{% endfor %}</details>
+{% endfor %}
+{{check("drafts_only","yes","只分析本次草稿，旧记忆仅按平台规则核对")}}
+{{monthly()}}
+{% if migration.groups|selectattr("status","equalto","unreviewed")|list %}{{check("retry_unreviewed","yes","把上次未完成的比较纳入新预览，可能再次收费")}}{% endif %}
+<button class="secondary">预览范围和费用</button><small>确认后才发送，不会开启持续整理。</small></form></details>
+{% elif ai_ready %}<p>没有可发给模型的普通草稿，仍可按平台规则核对。</p>
+{% endif %}
+{% if migration.related %}<details><summary>可能相关的主题</summary><p>确定是同一偏好时，可改成相同主题，把原称呼填入别名。</p>{% for suggestion in migration.related %}<p>{{suggestion}}</p>{% endfor %}</details>{% endif %}
+{% if ready %}
+<form method="post" action="/actions/transfer#transfer" enctype="multipart/form-data">{{batch("tr_commit")}}
+{% for g in ready %}{{field("reviewed",g.id ~ "." ~ g.revision)}}{% endfor %}
+<div class="adoption">{% for g in ready %}
+<div><strong>{{g.topic}}</strong>{% if g.scene %} · {{g.scene}}{% endif %}
+<small>{{'沿用' if g.current else '新增'}} · {{g.collection}}</small>
+<p>{{(g.current or g.proposed).value}}</p></div>
+{% endfor %}</div>
+<p>新增项默认仅本人可见，已有项沿用原权限。单条设置优先。{% if shared %}共享设置对当前和以后连接的 Agent 一起生效。{% else %}将来给新连接授权集合时，该连接也能访问未单独限制的条目。{% endif %}</p>
+{% if fresh|rejectattr('private_only')|list %}
+<details><summary>调整新增项的共享范围</summary>
+{% for g in fresh if not g.private_only %}<strong>{{g.collection}} / {{g.topic}}</strong>{{rights(g.hosts)}}{% endfor %}
+{{check("share","yes","按上述集合权限共享这些新增项")}}</details>
+{% endif %}
+<button>采用以上 {{ready|length}} 组</button></form>
+{% endif %}
+{% for g in migration.groups %}
+<details {% if g.status not in ('ready','duplicate','deferred','analyzing') and not g.suggestions %}open{% endif %}>
+<summary>{{g.topic}}{% if g.scene and g.scene not in g.topic %} · {{g.scene}}{% endif %}<small>{{states.get(g.status,'请核对')}}{% if g.until %} · {{g.until|stamp}} 复核{% endif %}</small></summary>
+<p>{{g.reason}}</p>
+{% if g.suggestions %}<p><a href="#advice">核对整理建议</a>，或修改、拆分、排除下列材料。</p>{% endif %}
+{% if g.current %}<p>现有 v{{g.current.version}} · {{g.current.value}}</p>{% endif %}
+{% if g.proposed %}<p>建议采用 · {{g.proposed.value}}</p>{% endif %}
+<details><summary>{{g.collection}} · {{'当前共享' if g.current else '选择共享后的权限'}}</summary>{{rights(g.hosts)}}</details>
+{% for r in g.candidates %}{{evidence(r)}}{% endfor %}
+{% if g.status!='blocked' %}
+<form method="post" action="/actions#transfer">{{batch("tr_commit")}}{{field("reviewed",g.id ~ "." ~ g.revision)}}
+<label>这组偏好怎么处理？
+<select name="choice" required><option value="">请选择</option>
+{% if g.current %}<option value="current">保留现值</option>{% endif %}
+{% if g.status in ('ready','duplicate') %}<option value="adopt">采用建议</option>{% endif %}
+{% for r in g.candidates if not r.clarify %}<option value="{{r.id}}">采用 {{r.source}} 第 {{r.line}} 项 / {{r.part}} · {{r.value}}</option>{% endfor %}
+<option value="defer">稍后决定</option></select></label>
+{% if not g.current %}
+{% if g.candidates|selectattr('legacy')|list %}{{check("rebuild","yes","已核对旧副本，确认单独重建")}}{% endif %}
+{% if not g.private_only %}{{check("share","yes","按上面的集合权限共享此项")}}{% endif %}
+{% endif %}
+<details><summary>稍后决定的提醒时间</summary><label>留空等新证据<input name="until" type="date" value=""></label></details>
+<button class="secondary">确认本组</button></form>
+{% endif %}</details>
+{% endfor %}
+{% endif %}
+{% if migration.groups or not migration.results or migration.rows|selectattr("state","equalto","sensitive")|list %}
+<details><summary>放弃未采用的草稿</summary>
+<form method="post" action="/actions#transfer">{{batch("tr_discard")}}{{field("revision",migration.revision)}}
+<label class="check"><input type="checkbox" name="confirm" value="yes" required>清除剩余草稿并取消待发分析，保留已采用内容和已发生的费用</label>
+<button class="danger">放弃草稿</button></form></details>
+{% endif %}
+{% endif %}
+</details>
+<details><summary>导出所选记忆</summary>
+<p>下载可重新迁入 OpenAlong 的 JSON 副本，保留现值、别名、场景和来源依据。不含账号、权限、模型授权。其他应用需支持此格式才能直接导入。</p>
+<form method="post" enctype="multipart/form-data" action="/actions/transfer">{{post("tr_export")}}
+{% for m in memories %}{{check("mid",m.id ~ "." ~ m.version,m.collection ~ ' / ' ~ m.topic ~ ' · v' ~ m.version ~ (' · 敏感' if m.sensitive else ''))}}{% else %}<p>当前没有可导出的记忆。</p>{% endfor %}
+{% if memories %}<button>下载副本</button><small>每次最多 500 项、1 MB。请妥善保管下载的明文。</small>{% endif %}</form>
+</details>
+{% if migration %}</article>{% endif %}

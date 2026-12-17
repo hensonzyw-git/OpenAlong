@@ -1,0 +1,89 @@
+#landing{--column-gap:min(5vw,72px);background:#fffefa;min-height:100svh}
+#landing .bounds{width:min(84%,1180px);margin:auto}
+#landing header,.entries,.start,.start>*,.guide-title{display:flex;align-items:center}
+#landing header,.guide-title{justify-content:space-between}
+#landing header{min-height:78px}
+#landing .brand{font-size:24px}
+.entries{gap:16px}
+.entries .setup-link,.entries [data-entry=login]{color:var(--ink)}
+.entries .setup-link{margin-right:8px}
+.entries [data-entry=login]{background:none;padding-inline:12px}
+.entries [data-entry=login]:hover{color:var(--green)}
+.entries [data-entry=register],.entries .button{padding:8px 23px}
+#landing .button:hover{text-decoration:none;filter:brightness(.92)}
+.hero{text-align:center;padding:clamp(68px,7vw,108px) 0 clamp(72px,7.5vw,116px)}
+.hero h1{font-size:clamp(44px,5vw,72px);font-weight:600;letter-spacing:-.045em;line-height:1.24;margin:0}
+.hero h1:lang(zh){padding-inline-start:.5em}
+.hero h1 span{color:var(--green)}
+.hero p{font-size:clamp(18px,1.4vw,20px);line-height:1.7;max-width:34em;margin:22px auto 32px;text-wrap:balance}
+.hero noscript small{display:block;margin-top:14px}
+.start{gap:14px;flex-wrap:wrap;justify-content:center}
+.start>*{gap:10px;justify-content:center;min-height:50px;padding:0 23px;border-radius:11px;font-size:16px;font-weight:600}
+.start a:not(.button){color:var(--ink);border:1px solid #263f3540}
+.start a:not(.button):hover{background:#eff5f0;text-decoration:none}
+.start svg,.features svg{fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+.features,.guide ol{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--column-gap)}
+.features{border-top:1px solid var(--edge);padding:clamp(46px,4.6vw,78px) 0}
+.features>div{position:relative}
+.features>div+div::before{content:"";position:absolute;inset:0 auto 0 calc(var(--column-gap) / -2);border-left:1px solid #dce4dc}
+.features svg{display:block;color:var(--green);width:44px;height:44px;stroke-width:2.25}
+.features .accent{stroke:#d87b30;stroke-width:2.6}
+.features h2{font-size:22px;margin:16px 0 8px}
+.features p,.guide p{font-size:16px;color:#52625e;margin:0;line-height:1.8;text-wrap:pretty}
+.guide{background:#eff5f0;border:0;margin:0;padding:52px 0 64px}
+.guide h2{font-size:28px;margin:0;letter-spacing:-.03em}
+.guide a span{margin-left:5px;font-size:18px}
+.guide ol{list-style:none;padding:0;margin:32px 0 0;counter-reset:step}
+.guide li{counter-increment:step}
+.guide h3{font-size:18px;margin:0 0 10px;display:flex;align-items:center;gap:12px}
+.guide h3::before{content:counter(step);font-size:14px;line-height:28px;text-align:center;background:#dceae1;color:#095b45;flex:none;width:28px;border-radius:50%}
+#back-home{margin:12px 0 0;padding:5px 0}
+#back-home:disabled{opacity:.5;cursor:progress}
+@media(max-width:1050px){
+  #landing .bounds{width:88%}
+  .features p,.guide p{font-size:15px}
+}
+@media(max-width:760px){
+  #landing header{min-height:66px}
+  #landing .brand{font-size:20px;gap:5px}
+  #landing .brand svg{width:32px}
+  .entries{gap:10px}
+  .entries [data-entry=register],.entries .button{padding:7px 17px}
+  .entries .setup-link{display:none}
+  .hero{padding:48px 0 56px}
+  .hero h1{font-size:clamp(34px,10.4vw,52px)}
+  .hero h1 span{display:block}
+  .hero p{font-size:16px;margin:18px auto 26px}
+  .start{gap:10px}
+  .start>*{font-size:15px;padding:0 16px;min-height:46px;gap:7px}
+  .features,.guide ol{display:block}
+  .features{padding:12px 0}
+  .features>div{padding:24px 0 24px 56px}
+  .features>div+div::before{inset:0 0 auto;border:0;border-top:1px solid var(--edge)}
+  .features svg{position:absolute;left:0;top:23px;width:37px;height:37px}
+  .features h2{margin:0 0 5px;font-size:19px}
+  .guide{padding:32px 0}
+  .guide-title{flex-wrap:wrap;gap:6px}
+  .guide h2{font-size:22px}
+  .guide a{font-size:14px}
+  .guide ol,.guide li{margin-top:22px}
+  .guide h3{font-size:17px;margin-bottom:5px;gap:8px}
+  .guide p{padding-left:36px}
+}
+@media(max-width:480px){
+  #landing header{width:92%}
+  #landing .brand{font-size:18px;gap:3px}
+  #landing .brand svg{width:27px}
+  .entries{gap:6px;font-size:14px}
+  .entries button{padding-inline:5px}
+  .entries [data-entry=login]{padding-inline:5px}
+  .entries [data-entry=register],.entries .button{padding-inline:11px}
+  .entries .language svg{display:none}
+}
+@media(max-width:360px){
+  #landing .brand{font-size:16px}
+  .entries{gap:3px;font-size:13px}
+  .hero p br{display:none}
+  .start>*{padding-inline:10px;font-size:14px}
+  .start svg{width:16px;height:16px}
+}

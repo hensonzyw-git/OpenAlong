@@ -1,0 +1,21 @@
+{% set why={'possible_alias':'可能同义，可核对后合并或确认别名','conflict':'可能冲突，请核对场景和本人表达时间','exception':'可能为独立场景，建议保留通用规则','split':'可能包含多条规则，建议分别处理','uncertain':'依据不足，建议保留现有做法'} %}
+{% for a in ai_advice %}
+<details {% if not a.deferred %}open{% endif %}><summary>{{'已暂缓 · ' if a.deferred else ''}}{{why[a.relation]}}</summary>
+{% for v in a['items'] %}<p><b>{{v.topic}}</b>　{{v.value}} {{v.scene}}</p>{% endfor %}
+{% if a.rule_reason %}<p>本地复核 · {{a.rule_reason}}</p>{% endif %}
+<p>依据　{{a.quotes|join(' / ')}} {{a.condition}}</p>
+{% if a.batch %}
+<form action="/actions" method="post">{{fields('tr_open')}}<input type="hidden" name="batch" value="{{a.batch}}"><button class="quiet">核对、改写或拆分本批草稿</button></form>
+{% else %}
+{% if a['items']|length == 2 and a.relation in ('possible_alias','conflict') and a['items'][0].scene == a['items'][1].scene %}
+{% for v in a['items'] %}
+<form action="/actions" method="post">{{fields('mr_merge_preview')}}<input type="hidden" name="mid" value="{{v.key[2:]}}"><input type="hidden" name="other" value="{{a['items'][1-loop.index0].key[2:]}}"><button class="quiet">预览合并，保留「{{v.topic}}」</button></form>
+{% endfor %}
+{% endif %}
+<a href="#current-memory">核对更正、别名或适用场景</a>
+{% endif %}
+<form action="/actions" method="post">{{fields('ai_advice')}}<input type="hidden" name="advice" value="{{a.id}}">
+<button name="choice" value="keep">{{'忽略此建议，按原草稿重新预览' if a.batch else '保留现状'}}</button>
+{% if a.deferred %}<button name="choice" value="open" class="quiet">恢复提示</button>
+{% else %}<button name="choice" value="defer" class="quiet">暂缓</button><label><input type="checkbox" name="later" value="yes">一周后再提示</label>{% endif %}</form>
+</details>{% endfor %}

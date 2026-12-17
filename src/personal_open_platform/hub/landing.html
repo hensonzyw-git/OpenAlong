@@ -1,0 +1,98 @@
+<div id="landing">
+  <header class="bounds">
+    {{brand()}}
+    <div class="entries">
+      <a class="setup-link" href="/install">{{ '安装指南' if zh else 'Setup guide' }}</a>
+      {% include 'language.html' %}
+      {% if signed_in %}
+      <a class="button" href="/console">{{ '控制台' if zh else 'Console' }}</a>
+      {% else %}
+      <button type="button" data-entry="login" hidden>{{ '登录' if zh else 'Sign in' }}</button>
+      <button type="button" data-entry="register" hidden>{{ '注册' if zh else 'Sign up' }}</button>
+      {% endif %}
+    </div>
+  </header>
+  <main>
+    <div class="hero bounds">
+      {% if zh %}
+      <h1>换个 Agent，<span>不用从头再来。</span></h1>
+      <p>用 OpenAlong 连接不同的 AI 助手，<br>按你的授权共享记忆、项目、工具和数据。</p>
+      {% else %}
+      <h1>Switch agents. <span>Keep going.</span></h1>
+      <p>Connect your AI assistants to OpenAlong. You choose which memories, projects, tools, and data they can share.</p>
+      {% endif %}
+      <div class="start">
+        {% if not signed_in %}
+        <button type="button" data-entry="register" hidden>{{ '凭邀请注册' if zh else 'Use an invite' }}
+          <svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3 12h17m-7-7 7 7-7 7"/>
+          </svg>
+        </button>
+        {% endif %}
+        <a href="/install"{% if signed_in %} class="button"{% endif %}>
+          <svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 6C9 4 5 4 2 5v14c3-1 7-1 10 1 3-2 7-2 10-1V5c-3-1-7-1-10 1v14"/>
+          </svg>
+          {{ '安装指南' if zh else 'Setup guide' }}
+        </a>
+      </div>
+      {% if not signed_in %}
+      <noscript><small>{{ '请启用 JavaScript 后登录或凭邀请码注册。' if zh else 'Enable JavaScript to sign in or use your invitation code.' }}</small></noscript>
+      {% endif %}
+    </div>
+    <div class="features bounds" role="group" aria-label="{{ '产品介绍' if zh else 'What you can share' }}">
+      <div>
+        <svg viewBox="0 0 48 48" aria-hidden="true">
+          <path d="M26 7H13a5 5 0 0 0-5 5v24a4 4 0 0 0 4 4h24V22M8 36a5 5 0 0 1 5-5h23M15 7v24m0 4.5h20"/>
+          <path class="accent" d="M35 3q1 8 8 9-7 1-8 9-1-8-8-9 7-1 8-9Z"/>
+        </svg>
+        <h2>{{ '个人记忆' if zh else 'Personal memory' }}</h2>
+        <p>{{ '把「周报先写结论」存为共享偏好。下次换个助手写周报，也能沿用这个习惯。' if zh else 'Save “Start my weekly reports with the main takeaway” once. Your next assistant can follow that preference too.' }}</p>
+      </div>
+      <div>
+        <svg viewBox="0 0 48 48" aria-hidden="true">
+          <path d="M6 16v-5a3 3 0 0 1 3-3h10l5 5h14a3 3 0 0 1 3 3v3H6v15a3 3 0 0 0 3 3h9M6 16v3"/>
+          <circle cx="33" cy="33" r="10"/>
+          <path class="accent" d="M33 27v6l4 2"/>
+        </svg>
+        <h2>{{ '项目历史' if zh else 'Project history' }}</h2>
+        <p>{{ '让新助手查阅项目记录，了解上次的决定、背后的原因和接下来要做的事。' if zh else 'Pick up where you left off. Your next assistant can see what you decided, why, and what to do next.' }}</p>
+      </div>
+      <div>
+        <svg viewBox="0 0 48 48" aria-hidden="true">
+          <path d="m26 11 11 11m-13-8-3 3a8 8 0 0 0 11 11l3-3m-14 3-6 6m-3-3 6 6-3 3a5 5 0 0 1-7-7Z"/>
+          <path class="accent" d="m29 14 7-7m-1 13 7-7"/>
+        </svg>
+        <h2>{{ '工具与数据' if zh else 'Tools and data' }}</h2>
+        <p>{{ '接入常用的 MCP 服务，换个助手也能按你的授权调用工具、查询原服务里的数据。' if zh else 'Connect your MCP services once. Each assistant can use the tools and access the data you allow.' }}</p>
+      </div>
+    </div>
+    <section class="guide">
+      <div class="bounds">
+        <div class="guide-title">
+          <h2>{{ '安装 OpenAlong' if zh else 'Set up OpenAlong' }}</h2>
+          <a href="/install">{{ '查看完整安装指南' if zh else 'View the full setup guide' }} <span aria-hidden="true">↗</span></a>
+        </div>
+        <ol>
+          {% if zh %}
+          {% if signed_in %}
+          <li><h3>选择共享范围</h3><p>在控制台选择允许 AI 助手访问的项目、记忆和工具。</p></li>
+          {% else %}
+          <li><h3>开通账号</h3><p>首次使用需要邀请码。已有账号可直接登录，在控制台管理共享范围。</p></li>
+          {% endif %}
+          <li><h3>连接你的 Agent</h3><p>打开安装指南，选择客户端，按对应说明安装并确认连接。</p></li>
+          <li><h3>验证连接</h3><p>在控制台开放一个项目，再开新对话，问助手「这个项目上次做到哪了？」</p></li>
+          {% else %}
+          {% if signed_in %}
+          <li><h3>Choose what to share</h3><p>In the Console, choose which projects, memories, and tools your assistants can access.</p></li>
+          {% else %}
+          <li><h3>Create your account</h3><p>Sign up with an invitation code, or sign in to manage what you share in the Console.</p></li>
+          {% endif %}
+          <li><h3>Connect your agent</h3><p>Choose your app in the setup guide, follow the steps, and confirm the connection.</p></li>
+          <li><h3>Try it out</h3><p>Share a project in the Console. In a new chat, ask “Where did we leave off on this project?”</p></li>
+          {% endif %}
+        </ol>
+      </div>
+    </section>
+  </main>
+</div>

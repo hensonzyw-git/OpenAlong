@@ -1,0 +1,16 @@
+<details>
+<summary>来源与历史版本</summary>
+<p>来源　{{m.source}}{% if m.details.scene %} · 适用场景　{{m.details.scene}}{% endif %}{% if m.details.aliases %} · 别名　{{m.details.aliases|join('、')}}{% endif %}</p>
+{% for record in history if record.memory==m.id and record.version!=m.version %}
+<form action="/actions" method="post" class="rule">
+{{post('mem_restore')}}{{field('mid',m.id)}}{{field('version',m.version)}}{{field('restore',record.version)}}
+<small>v{{record.version}} · {{record.changed|stamp}} · {{record.source}}</small>
+<p>{{record.value}}</p>
+<label class="check"><input type="checkbox" name="confirm" value="yes" required>作为新版本恢复，保留当前权限限制</label>
+{% if m.sensitive %}{{field('sensitive','yes')}}{% endif %}<button class="secondary">恢复此版本</button>
+</form>
+{% else %}<small>暂无更早版本</small>{% endfor %}
+<form method="post" action="/actions" class="rule">{{post('mem_delete')}}{{field('mid',m.id)}}{{field('version',m.version)}}
+<label class="check"><input type="checkbox" name="confirm" value="yes" required>同时清除全部历史版本，已导出的副本不受影响</label>
+<button class="danger">删除这条记忆</button></form>
+</details>

@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="{{ 'zh-CN' if zh else 'en' }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{ '连接你的 Agent' if zh else 'Connect your agent' }} · OpenAlong</title>
+<link rel="stylesheet" href="/website.css">
+<link rel="stylesheet" href="/setup.css">
+<script src="/setup.js" defer></script>
+</head>
+<body class="install">
+<header class="mast">
+  <a class="brand" href="/">
+    <svg width="40" height="34" viewBox="0 0 48 36" fill="none" aria-hidden="true">
+      <path d="M18 13C9 2-1 18 7 25C16 33 26 7 35 8C47 9 45 31 32 26L27 22" stroke="currentColor" stroke-width="5.5" stroke-linecap="round"/>
+      <circle cx="18" cy="13" r="3" fill="#e4a454"/>
+    </svg>OpenAlong
+  </a>
+  <a class="manage" href="/console/agents">{{ '管理已有连接' if zh else 'Manage connections' }} ↗</a>
+  {% include 'language.html' %}
+</header>
+<main>
+  <section class="welcome">
+    <small>AGENT SETUP　/　v{{version}}</small>
+    <p>{{ '请核对自部署实例的 MCP 地址' if zh else 'Check your instance’s MCP URL' }} <code>{{resource}}</code></p>
+    {% if zh %}
+    <h1>换个 Agent，接着做。</h1>
+    <p>把这段话发给新 Agent。确认连接后，它就能使用你在 Console 开放的项目、个人记忆和服务。首次使用请先<a href="/">登录或凭邀请注册</a>。</p>
+    {% else %}
+    <h1>Connect your agent</h1>
+    <p>New to OpenAlong? <a href="/">Sign in or register with an invitation</a> first. Send the prompt below to your agent. Once you confirm the connection, it can use the projects, memories and services you share in the Console.</p>
+    {% endif %}
+  </section>
+  <section class="prompt-card" aria-label="{{ '安装提示词' if zh else 'Setup prompt' }}">
+    <p id="prompt">{{prompt}}</p>
+    <div class="tools">
+      <button type="button" data-copy="prompt">{{ '复制给 Agent' if zh else 'Copy prompt' }}</button>
+      <a href="{{ '/install.md' if zh else '/install.en.md' }}">{{ '查看安装说明' if zh else 'Read the setup guide' }} ↗</a>
+    </div>
+  </section>
+  <p role="status" id="copied"></p>
+  <section class="choices">
+    <h2>{{ '选择你的客户端' if zh else 'Choose your client' }}</h2>
+    <p>{{ '先检查当前设备和安装方式。客户端可能要求你信任插件、重新加载或确认本机文件访问。' if zh else 'Check the setup steps for this device. Your client may ask you to trust a plugin, reload or allow access to local files.' }}</p>
+    <div class="targets">
+      <label for="host">{{ '客户端' if zh else 'Client' }}</label>
+      <select id="host">
+        {% for k,name in clients.items() %}<option value="{{k}}">{{name}}</option>{% endfor %}
+        <option value="doubao">{{ '豆包工作' if zh else 'Doubao Work' }}</option>
+        {% for k,item in other_clients.items() %}<option value="{{k}}">{{item[0]}}</option>{% endfor %}
+        <option value="other">{{ '其他 Agent' if zh else 'Other agent' }}</option>
+      </select>
+    </div>
+    <div id="help">
+      {% for k,name in clients.items() %}
+      <section data-host="{{k}}" {% if k!='codex' %}hidden{% endif %}>
+        {% if k in ('codex','claude') %}
+        <h3>{{name}} · {{ '本地插件' if zh else 'Local plugin' }}</h3>
+        <p>{{ '安装时会保留已有的 OpenAlong 连接。首次使用本地桥接登录时，需要 macOS 钥匙串和系统浏览器。' if zh else 'Setup keeps your existing OpenAlong connection. Signing in through the local bridge for the first time requires macOS Keychain and your default browser.' }}</p>
+        {% if k=='codex' %}
+        {% if zh %}
+        <p><strong>安装后，请在 Codex 中信任 Hooks。</strong> 桌面 App 直接点输入框旁的 <strong>Review hooks</strong>，或打开 <strong>设置 → Hooks</strong>。使用 Codex CLI 时，在交互会话中输入 <code>/hooks</code>。</p>
+        <p>找到 <code>openalong@openalong-local</code> 的 <code>SessionStart</code>、<code>PostToolUse</code> 和 <code>Stop</code>。核对执行命令后逐项信任。更新后如再次提示，请重新核对。</p>
+        <p>未信任时，项目可能仍可读取，但 Codex 会跳过相应 Hook。<code>doctor</code> 无法确认信任状态。</p>
+        {% else %}
+        <p><strong>Review and trust the hooks after installation.</strong> In the Codex desktop app, select <strong>Review hooks</strong> next to the message box or open <strong>Settings → Hooks</strong>. In Codex CLI, enter <code>/hooks</code> in an interactive session.</p>
+        <p>Under <code>openalong@openalong-local</code>, find <code>SessionStart</code>, <code>PostToolUse</code> and <code>Stop</code>. Review each command before trusting it. Check again if prompted after an update.</p>
+        <p>Codex skips untrusted hooks even if you can read projects. The <code>doctor</code> command cannot verify hook trust.</p>
+        {% endif %}
+        {% elif zh %}
+        <p>在 Claude Code 中输入 <code>/hooks</code> 可只读查看插件来源和命令。按客户端提示处理权限。</p>
+        {% else %}
+        <p>In Claude Code, enter <code>/hooks</code> for a read-only view of plugin sources and commands. Follow the client’s prompts to manage permissions.</p>
+        {% endif %}
+        {% if zh %}
+        <p>需要 Git 补漏时，在 <a href="/console/projects">Console → 项目历史</a> 确认「主动记录重要进展」已开启，目标项目已关联仓库且允许追加。客户端仍可能拒绝写入，请核对保存回执。</p>
+        {% else %}
+        <p>To recover missing Git records, open <a href="/console/projects">Project history in the Console</a>. Check that automatic recording is on, the repository is linked to the project and the agent can add records. Your client may still block a write, so check for a receipt.</p>
+        {% endif %}
+        <details><summary>{{ '使用 CLI 安装' if zh else 'Install from the command line' }}</summary>
+          <p>{{ '在 macOS 终端运行。需要 Python 3.11 或以上版本、curl 和 shasum。命令会下载到新目录并核对校验值。' if zh else 'Run this command in Terminal on macOS with Python 3.11 or later, curl and shasum. It downloads the files into a new directory and verifies their checksums.' }}</p>
+          <pre id="cmd-{{k}}">{{command}} &amp;&amp;
+"$openalong_python" -I openalong.py install --host {{k}}</pre>
+          <button type="button" class="secondary" data-copy="cmd-{{k}}">{{ '复制 CLI 命令' if zh else 'Copy command' }}</button>
+          {% if zh %}
+          <p>在同一终端和目录中运行 <code>"$openalong_python" -I openalong.py doctor --host {{k}}</code>。已有连接先验证读取。仅本机桥接没有登录或已失效时运行 <code>"$openalong_python" -I openalong.py login --host {{k}}</code>。回到客户端启用插件后，请它读取一个已开放的项目。</p>
+          {% else %}
+          <p>In the same terminal and directory, run <code>"$openalong_python" -I openalong.py doctor --host {{k}}</code>. Test read access first if you already have a connection. Only run <code>"$openalong_python" -I openalong.py login --host {{k}}</code> if the local bridge needs a new sign-in. Enable the plugin in your client and ask the agent to read a project you’ve shared.</p>
+          {% endif %}
+        </details>
+        {% else %}
+        <h3>{{name}} · {{ '手动导入待验证' if zh else 'Manual import unverified' }}</h3>
+        <p>{{ '先检查当前版本是否有本地插件导入入口。此包供兼容性验证，尚未确认导入、授权与首次调用能在你的版本中完成。' if zh else 'Check whether your version supports local plugin imports. This package is for compatibility testing. Import, authorization and the first tool call remain unverified on your version.' }}</p>
+        <a href="/downloads/openalong-{{k}}.zip">{{ '下载' if zh else 'Download' }} {{name}} {{ '测试包' if zh else 'test package' }} ↓</a>
+        {% endif %}
+      </section>
+      {% endfor %}
+      <section data-host="doubao" hidden>
+        <h3>{{ '豆包工作 · 仅核对入口' if zh else 'Doubao Work · Menu availability only' }}</h3>
+        <p>{{ 'macOS 2.34.6 可在对话框中看到「插件」和「技能」。普通账号的外部插件安装和授权尚待验证。请核对账号权限。' if zh else 'The macOS app version 2.34.6 shows Plugins and Skills in chat. External plugin installation and authorization remain unverified for standard accounts. Check your account permissions.' }}
+          <a href="https://open.doubao.com/document/plugin-docs-center/getting-started/what-is-plugin">{{ '官方插件说明' if zh else 'Plugin documentation' }} ↗</a>
+        </p>
+      </section>
+      {% for k,item in other_clients.items() %}
+      <section data-host="{{k}}" hidden>
+        <h3>{{item[0]}} · {{ '本轮接入未验证' if zh else 'Setup unverified' }}</h3>
+        <p>{{item[1]}}</p>
+        <p>{{ '新安装、跨端接手和自动补漏尚未在此端完成验证。' if zh else 'Fresh installation, resuming work from another client and automatic recovery of missing records remain unverified here.' }}</p>
+      </section>
+      {% endfor %}
+      <section data-host="other" hidden>
+        <h3>{{ '其他 Agent · 先核对连接器' if zh else 'Other agent · Check connector support' }}</h3>
+        <p>{{ '若已有 OpenAlong 连接，请先让它列出可访问的项目。没有现成连接时，先核对客户端是否支持自定义远程 MCP 和受支持的授权方式。仅连接 MCP 时，自动补漏仍需单独验证。' if zh else 'If you already have an OpenAlong connection, ask the agent to list your accessible projects. Otherwise, check whether your client supports custom remote MCP servers and a compatible authorization method. Verify automatic recovery of missing records separately.' }}</p>
+        <code>{{resource}}</code>
+      </section>
+    </div>
+  </section>
+  <noscript>{{ '请选择上方文字手动复制，或打开安装说明查看各端步骤。' if zh else 'Copy the text above manually or open the setup guide for client instructions.' }}</noscript>
+  <footer>{% if zh %}权限由你在 <a href="/console">Console</a> 统一管理。需要停止某个 Agent 的访问时，请断开它的连接。{% else %}Manage permissions in the <a href="/console">Console</a>. Disconnect an agent to revoke its access.{% endif %}</footer>
+</main>
+</body></html>

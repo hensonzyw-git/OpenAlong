@@ -1,0 +1,41 @@
+{% macro scope(kind,target,choices,headline,version=0,collection=none) %}
+{% set exact=(kind,target) in shared.grants %}
+{% set inherited=shared.grants.get(('collection',collection),[]) if collection else [] %}
+{% set assigned=shared.grants.get((kind,target),inherited) %}
+<details class="permission"><summary>{{headline}} <small>
+{% if collection and not exact %}继承集合 · {% endif %}{{assigned|length}} 项</small></summary>
+<form action="/actions" method="post">
+{{post("account_rule",target)}}{{field("revision",shared.revision)}}{{field("kind",kind)}}{{field("version",version)}}
+<p>适用于当前和以后接入的所有 Agent。{% if kind=='memory' %}单条设置优先。{% endif %}取消全部勾选可停止共享。</p>
+<div class="wrap">{% for k,v in choices.items() %}{{check("rights",k,v,k in assigned)}}{% endfor %}</div>
+<button class="secondary">保存账号权限</button>
+{% if collection and exact %}<button class="quiet" name="inherit" value="1">恢复继承</button>{% endif %}
+</form></details>
+{% endmacro %}
+{% macro transition() %}
+<article><h2>将旧连接切换为账号统一管理</h2>
+<p>未切换前，原有权限保持不变。默认保留所有有效连接共有的权限。下方列出各端当前的范围，你可以选择其他已授权的操作。切换后，新旧连接都按同一设置使用，仍受客户端能力和原有授权上限限制。</p>
+<form action="/actions" method="post">
+{{post("unify")}}{{field("snapshot",migration.signature)}}
+{% for group in migration.groups %}
+{% set index=loop.index0 %}
+<h3>{{{'project':'项目','memory':'记忆条目','collection':'记忆集合','service':'服务','defaults':'项目默认值'}[group.kind]}} · {{group.label}} {% if group.target and group.kind!='collection' %}<small>{{group.target[:8]}}</small>{% endif %}</h3>
+{% for hid,tools in group.sources.items() %}<p>{{migration.names[hid]}}　<small>{% for t in tools %}{{labels.get(t,memory_rights.get(t,project_rights.get(t,t)))}}{{'、' if not loop.last}}{% else %}无{% endfor %}</small></p>{% endfor %}
+<div class="wrap">{% for o in group.options %}{{check("rule_" ~ index,o.name,labels.get(o.name,memory_rights.get(o.name,project_rights.get(o.name,o.name))),o.common)}}{% else %}<small>暂不开放，切换后可在对应页面设置。</small>{% endfor %}</div>
+{% endfor %}
+{% if migration.idle %}<p>闲置连接不计入共同范围。{{migration.idle|join('、')}} 需重连后才能使用。</p>{% endif %}
+<p class="warn">切换时，失去权限的待确认记忆和未发送业务申请将取消。已发送的任务不会撤回。</p>
+<label class="check"><input name="confirm" type="checkbox" value="yes" required>已核对统一范围及受影响的连接</label>
+<button>确认切换到账号权限</button>
+</form></article>
+{% endmacro %}
+{% macro defaults() %}
+<article><h2>项目默认设置</h2>
+<p>所有 Agent 共用。新项目的默认范围适用于以后在任一端新建或迁入的项目。下方可单独管理已有项目。</p>
+<form action="/actions" method="post">{{post("account_rule")}}{{field("revision",shared.revision)}}{{field("kind","defaults")}}
+<div class="wrap">{{check("create","1","允许按要求创建项目",shared.may_create)}}{{check("proactive","1","主动记录重要进展",shared.proactive)}}</div>
+<small>关闭主动记录后，只有你明确要求时才会保存。仍需项目允许追加。</small>
+<h3>新建或迁入后的默认权限</h3>
+<div class="wrap">{% for k,v in project_rights.items() %}{% set n='project.append' if k=='append' else k %}{{check("preset",n,v,n in shared.defaults)}}{% endfor %}</div>
+<button class="secondary">保存项目设置</button></form></article>
+{% endmacro %}

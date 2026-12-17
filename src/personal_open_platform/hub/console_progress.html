@@ -1,0 +1,35 @@
+{% if ai_scopes or ai_paused %}
+{% set states={'open':'等待处理','active':'已授权','done':'已结束','ok':'已完成','partial':'部分完成','failed_requeued':'失败项已另行发起','some_stale':'部分材料已失效','restored':'副本已停用','revoked':'已停用','sending':'已进入发送阶段','pending':'尚未发送','cancelled':'已取消','stale':'结果已作废','rate_limited':'服务限流','invalid_output':'结果未通过校验','unknown':'费用待核对','usage_mismatch':'用量不符','budget':'额度不足','expired':'处理超时','auth_failed':'鉴权失败','insufficient_balance':'余额不足','settled':'已结清','service_error':'服务异常','billing_mismatch':'账单存在差异'} %}
+{% if ai_paused %}<p class="warn">有费用待核对，已暂停新的发送。可在下方核对费用。</p>{% endif %}
+{% set recent=ai_scopes|first %}
+{% if recent and recent.batch and (recent.enabled or recent.state=='done') %}
+{% set latest=batches|selectattr('id','equalto',recent.batch)|first %}
+{% if latest and latest.pending %}
+<form method="post" action="/actions#transfer" class="inline">
+{{post('tr_open')}}{{field('batch',recent.batch)}}
+<span>{{latest.first_source}} · {{'正在核对或等待处理' if recent.enabled else '本次分析已结束'}}，还有 {{latest.pending}} 项待处理。</span>
+<button class="secondary">继续核对迁入内容</button></form>
+{% endif %}{% endif %}
+<details class="progress" {% if ai_paused %}open{% endif %}><summary>整理进度与费用</summary>
+<p>按北京时间计月。查看进度、刷新和核对账单不会重新发送。</p>
+{% for s in ai_scopes if s.batch and (s.enabled or (s.state=='done' and s.count)) %}
+<form method="post" action="/actions">{{post('ai_stop')}}{{field('scope',s.id)}}
+{% set batch=batches|selectattr('id','equalto',s.batch)|first %}
+<strong>单次分析 · {{batch.created|stamp if batch else ''}} · {{s.count}} 项 · {{states.get(s.state,'待核对')}}</strong>
+{{consent('停止后续发送并作废这次分析的建议。已发请求仍可能扣费。')}}<button class="secondary">{{'停止本次分析' if s.enabled else '作废本次建议'}}</button></form>
+{% endfor %}
+{% for r in ai_runs %}<details><summary>{{r.created|stamp}} · {{'一次迁移' if r.batch else '持续整理'}} · {{states.get(r.state,'待核对')}}</summary>
+<p>共 {{r.total}} 次请求，完整通过 {{r.complete or 0}} 次，部分通过 {{r.partial or 0}} 次。{% if r.skipped %}另有 {{r.skipped}} 项未比较。{% endif %}{{r.unrelated}} 项比较没有提出建议。</p>
+{% if ai_ready and not ai_paused and r.remaining and r.active and r.state not in ('open','done','cancelled') %}
+<form method="post" action="/actions">{{post('ai_continue')}}{{field('run',r.id)}}{{consent('按原上限继续本次尚未发送的部分','confirmed')}}<button>继续整理</button></form>{% endif %}
+{% for t in ai_tasks if t.run==r.id %}
+<div class="rule"><small>{{t.started|stamp}} · {{states.get(t.state,'未完成')}} {% if t.problem %}· {{states.get(t.problem,'需要核对')}}{% endif %} · 预留 {{yuan(t.reserved)}} {% if t.cost is not none %} · 已计 {{yuan(t.cost)}}{% endif %}</small>
+{% if t.failed %}<p>未完成判断的比较　{{t.failed_items|join('、')}}。需要重试时，请重新预览并确认费用。</p>{% endif %}
+{% if t.state in ('unknown','usage_mismatch') or t.problem=='billing_mismatch' %}
+<form method="post" action="/actions">{{post('ai_settle')}}{{field('task',t.id)}}
+<label>核实后的实付金额（元）<input name="cost" type="number" min="0" step="0.000001" required></label>
+{{consent('已对照服务商账单，确认此次扣费','verified')}}<button>仅结清费用</button></form>
+{% endif %}</div>
+{% endfor %}</details>{% endfor %}
+</details>
+{% endif %}
