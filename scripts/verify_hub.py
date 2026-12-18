@@ -1,6 +1,7 @@
 """Real loopback process, isolated SQLite and standard MCP client. No user data."""
 
 import asyncio
+import base64
 import os
 import secrets
 import socket
@@ -31,7 +32,10 @@ async def verify_mcp(url, token, mid):
         streamable_http_client(url + "/mcp/", http_client=client) as (rx, tx, _),
         ClientSession(rx, tx) as session,
     ):
-        await session.initialize()
+        from personal_open_platform.hub.release_info import PRODUCT_VERSION
+
+        initial = await session.initialize()
+        assert initial.serverInfo.version == PRODUCT_VERSION
         tools = await session.list_tools()
         assert {
             "save_memory",
@@ -51,8 +55,11 @@ async def verify_mcp(url, token, mid):
 
 def run(browser=None):
     with TemporaryDirectory() as temp:
-        root = Path(temp)
-        hub = Hub(root)
+        root = Path(temp) / "hub"
+        separate = Path(temp) / "recovery"
+        separate.mkdir(mode=0o700)
+        key = secrets.token_bytes(32)
+        hub = Hub(root, key, managed=True, create=True, recovery=separate)
         a, ta = hub.connect("local", "客户端 A")
         b, tb = hub.connect("local", "客户端 B")
         for h in (a, b):
@@ -67,13 +74,20 @@ def run(browser=None):
                 "-m",
                 "personal_open_platform.hub.cli",
                 "--root",
-                temp,
+                str(root),
+                "--recovery-directory",
+                str(separate),
                 "--port",
                 str(api),
                 "--admin-port",
                 str(admin),
             ],
-            env={**os.environ, "POP_OWNER_LOGIN": password},
+            env={
+                "PATH": os.environ["PATH"],
+                "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+                "POP_HUB_KEY": base64.b64encode(key).decode(),
+                "POP_OWNER_LOGIN": password,
+            },
         ) as process:
             try:
                 with httpx.Client(

@@ -87,46 +87,50 @@ def maximum(scopes):
     return {tool for tool in ALL if PROTOCOL.get(tool, "platform.use") in scopes}
 
 
+def web_schema():
+    triggers = "".join(
+        f"""CREATE TRIGGER IF NOT EXISTS web_{table}_{verb} AFTER {verb} ON {table}
+        BEGIN UPDATE checkpoint SET marker=hex(randomblob(32)); END;"""
+        for table in (
+            "account_policy",
+            "members",
+            "invites",
+            "policies",
+            "remotes",
+            "confirmations",
+            "browsers",
+        )
+        for verb in ("INSERT", "DELETE", "UPDATE")
+    )
+    return (
+        SCHEMA
+        + account_policy.SCHEMA
+        + triggers
+        + """
+    CREATE TRIGGER IF NOT EXISTS cancel_notes AFTER UPDATE OF revoked ON hosts
+    WHEN NEW.revoked IS NOT NULL BEGIN
+      UPDATE confirmations SET payload=NULL,status='cancelled' WHERE host=NEW.id AND status='pending';
+      DELETE FROM policies WHERE host=NEW.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS cancel_deleted_notes AFTER DELETE ON memories BEGIN
+      UPDATE confirmations SET payload=NULL,status='cancelled'
+        WHERE owner=OLD.owner AND target=OLD.id AND status='pending';
+    END;
+    CREATE TRIGGER IF NOT EXISTS cancel_changed_notes AFTER UPDATE OF version,subject ON memories BEGIN
+      UPDATE confirmations SET payload=NULL,status='cancelled'
+        WHERE owner=OLD.owner AND target=OLD.id AND status='pending';
+    END;
+    -- Scene and alias edits replace the details row without changing the value version.
+    CREATE TRIGGER IF NOT EXISTS cancel_reconfigured_notes AFTER INSERT ON memory_details BEGIN
+      UPDATE confirmations SET payload=NULL,status='cancelled'
+        WHERE target=NEW.memory AND status='pending';
+    END;"""
+    )
+
+
 def setup(hub, issuer, subject, owner):
     with hub.db(True) as db:
-        triggers = "".join(
-            f"""CREATE TRIGGER IF NOT EXISTS web_{table}_{verb} AFTER {verb} ON {table}
-            BEGIN UPDATE checkpoint SET marker=hex(randomblob(32)); END;"""
-            for table in (
-                "account_policy",
-                "members",
-                "invites",
-                "policies",
-                "remotes",
-                "confirmations",
-                "browsers",
-            )
-            for verb in ("INSERT", "DELETE", "UPDATE")
-        )
-        db.executescript(
-            SCHEMA
-            + account_policy.SCHEMA
-            + triggers
-            + """
-        CREATE TRIGGER IF NOT EXISTS cancel_notes AFTER UPDATE OF revoked ON hosts
-        WHEN NEW.revoked IS NOT NULL BEGIN
-          UPDATE confirmations SET payload=NULL,status='cancelled' WHERE host=NEW.id AND status='pending';
-          DELETE FROM policies WHERE host=NEW.id;
-        END;
-        CREATE TRIGGER IF NOT EXISTS cancel_deleted_notes AFTER DELETE ON memories BEGIN
-          UPDATE confirmations SET payload=NULL,status='cancelled'
-            WHERE owner=OLD.owner AND target=OLD.id AND status='pending';
-        END;
-        CREATE TRIGGER IF NOT EXISTS cancel_changed_notes AFTER UPDATE OF version,subject ON memories BEGIN
-          UPDATE confirmations SET payload=NULL,status='cancelled'
-            WHERE owner=OLD.owner AND target=OLD.id AND status='pending';
-        END;
-        -- Scene and alias edits replace the details row without changing the value version.
-        CREATE TRIGGER IF NOT EXISTS cancel_reconfigured_notes AFTER INSERT ON memory_details BEGIN
-          UPDATE confirmations SET payload=NULL,status='cancelled'
-            WHERE target=NEW.memory AND status='pending';
-        END;"""
-        )
+        db.executescript(web_schema())
         db.execute("BEGIN IMMEDIATE")
         added = db.execute(
             "INSERT OR IGNORE INTO members(owner,issuer,subject,admin,enabled,created) VALUES(?,?,?,1,1,?)",
@@ -279,7 +283,7 @@ def end_access(db, owner):
         revoke_host(db, owner, r[0])
 
 
-def set_enabled(db, actor, owner, enabled):
+def set_enabled(db, actor, owner, enabled, *, operation_id=None):
     member(db, actor, True)
     row = db.execute("SELECT * FROM members WHERE owner=?", (owner,)).fetchone()
     require(row and row["enabled"] != enabled, "stale_status", 409)
@@ -298,7 +302,52 @@ def set_enabled(db, actor, owner, enabled):
         "UPDATE members SET enabled=?,generation=generation+1 WHERE owner=?",
         (enabled, owner),
     )
-    log(db, actor, "enable" if enabled else "disable", owner)
+    db.execute(
+        "INSERT INTO events VALUES(?,?,?,?,?,?)",
+        (
+            operation_id or uid(),
+            actor,
+            "enable" if enabled else "disable",
+            owner,
+            now(),
+            "ok",
+        ),
+    )
+
+
+def manage_access(hub, token, csrf, actor, target, enabled, confirmed):
+    """Ticket issuance precedes the commit. Session and role are checked again inside."""
+    from contextlib import nullcontext
+
+    from . import operations
+
+    with hub.db() as db:
+        require(session(db, token, csrf, admin=True)["owner"] == actor and confirmed)
+    if hub.managed:
+        with hub.db() as read:
+            try:
+                operations.reconcile(hub.path.parent, read)
+            except Exception:  # noqa: BLE001 -- reconciliation cannot delay an emergency stop.
+                operations.alert("emergency_needs_review")
+        boundary = operations.privileged(
+            hub.path.parent,
+            "account.enable" if enabled else "account.disable",
+            target,
+            emergency=not enabled,
+            actor=actor,
+        )
+    else:
+        # Direct library fixtures have no privileged executor or socket.
+        boundary = nullcontext(operations.Receipt(uid()))
+    with boundary as receipt:
+        with hub.db(True) as db:
+            require(
+                session(db, token, csrf, admin=True)["owner"] == actor and confirmed
+            )
+            set_enabled(db, actor, target, enabled, operation_id=receipt.id)
+            receipt.before = int(not enabled)
+            receipt.after = int(enabled)
+        receipt.count = 1
 
 
 def new_key(db, owner, name, scopes, until, host=None, recover=False):

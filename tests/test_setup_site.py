@@ -19,7 +19,7 @@ from build_agent_setup import build
 from test_web_console import ROOT, Browser, query, web_domain
 
 from personal_open_platform.hub import openalong_connect as bridge
-from personal_open_platform.hub.setup_site import BRIDGE, CLIENTS, connector, release
+from personal_open_platform.hub.setup_site import BRIDGE, CLIENTS, all_assets, connector
 
 
 @pytest.fixture()
@@ -29,7 +29,7 @@ def site(tmp_path, monkeypatch):
 
 def test_hook_review_guidance_by_client(site, tmp_path):
     web = Browser(site).http
-    with ZipFile(build(tmp_path, site.resource)) as bundle:
+    with ZipFile(build(tmp_path, ROOT, site.resource)) as bundle:
         readme = bundle.read("README.md").decode()
         assert site.resource in readme
         assert b"PolyForm Noncommercial License 1.0.0" in bundle.read("LICENSE")
@@ -200,6 +200,7 @@ def test_connected_clients_and_revocation(site, tmp_path, monkeypatch):
         record = call(
             a,
             "project_append",
+            mode="requested",
             project_id=pid,
             kind="observation",
             topic="city",
@@ -339,7 +340,7 @@ def test_concurrent_process_refresh(tmp_path):
 )
 def test_packages_require_https_resource(url):
     with pytest.raises(ValueError):
-        release(url)
+        all_assets("https://site.invalid", url, "")
 
 
 def test_keychain_accounts_isolate_resources_and_clients(monkeypatch):
@@ -352,3 +353,21 @@ def test_keychain_accounts_isolate_resources_and_clients(monkeypatch):
     monkeypatch.setattr(bridge, "RESOURCE", "")
     with pytest.raises(bridge.Failure):
         bridge.keychain_account("codex")
+
+
+def test_bilingual_upgrade_prompt_is_separate_and_keeps_original(site):
+    web = Browser(site).http
+    for lang, guide, label in [
+        ("zh", "install.md", "升级本地插件"),
+        ("en", "install.en.md", "Update the local plugin"),
+    ]:
+        html = web.get("/install?lang=" + lang, follow_redirects=True).text
+        prompt = html.split('id="upgrade">')[1].split("</p>")[0]
+        assert label in html and f"{ROOT}/{guide}" in prompt
+        assert ("请勿安装" if lang == "zh" else "Skip installation") in prompt
+        assert (
+            html.count('data-copy="upgrade"') == html.count('data-copy="prompt"') == 1
+        )
+        assert "/upgrade" not in html and "/update" not in html
+        assert "update --host HOST --source " + ROOT in web.get("/" + guide).text
+    assert web.get("/downloads/trust.json").status_code == 404

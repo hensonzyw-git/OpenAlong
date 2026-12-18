@@ -61,7 +61,14 @@ def test_account_history_permissions_and_restore(domain):
                 "SELECT version,value FROM memories WHERE id=?", (mid,)
             ).fetchone()
         ) == (3, "先确认例外")
-    assert post(u, "mem_delete", mid=mid, version=3, confirm="yes").status_code == 303
+    assert post(u, "mem_delete", mid=mid, version=3, confirm="yes").status_code == 409
+    stamp = web.extract(page(u), "preview")
+    assert (
+        post(
+            u, "mem_delete", mid=mid, version=3, confirm="yes", preview=stamp
+        ).status_code
+        == 303
+    )
     assert "先确认例外" not in page(u).text
     with d.hub.db() as db:
         assert (
@@ -284,3 +291,35 @@ def test_stopped_entry_text_requires_deliberate_archive_access(domain):
     assert "开篇提要" not in page(u).text
     assert "开篇提要" in post(u, "mem_archive").text
     assert "开篇提要" not in post(also, "mem_archive").text
+
+
+def test_protection_and_changed_details_invalidate_confirmation(domain):
+    import re
+
+    u = web.Browser(domain).login("sample", domain.admin.invite())
+    assert post(u, "mem_add", topic="合成主题", value="示例内容").status_code == 303
+    info = u.http.get("/console/protection")
+    assert info.status_code == 200
+    assert "OpenAlong 0.3.0" in info.text and "已获授权的服务端可以解密" in info.text
+    assert "尚未核实" in info.text and "示例内容" not in info.text
+    with domain.hub.db() as db:
+        (mid,) = db.execute(
+            "SELECT id FROM memories WHERE owner=?", (u.owner,)
+        ).fetchone()
+    old = page(u)
+    stamp = web.extract(old, "preview")
+    selected = re.search(mid + r"\.1\.[a-f0-9]{64}", old.text)[0]
+    assert (
+        post(
+            u, "mr_details", mid=mid, version=1, revision=0, aliases="新别名"
+        ).status_code
+        == 303
+    )
+    assert (
+        post(
+            u, "mem_delete", mid=mid, version=1, confirm="yes", preview=stamp
+        ).status_code
+        == 409
+    )
+    assert post(u, "tr_export", mid=selected).status_code == 409
+    assert "新别名" in page(u).text

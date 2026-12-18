@@ -1,7 +1,6 @@
 """Synthetic owner-only imports; no Host, production files or network required."""
 
 import json
-import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -369,7 +368,7 @@ def test_empty_slot_snapshot_and_split_cannot_lift_restrictions(hub):
     assert not memory.recall(hub, h, "格式")["matches"]
     bid = add(hub, [{"topic": "随笔", "value": "精炼"}])
     g = preview(hub, bid)["groups"][0]
-    with sqlite3.connect(hub.path) as db:
+    with hub.db(True) as db:
         c.invalidate_snapshot(db)
     assert commit(hub, bid, choose(g))[0]["status"] == "stale_preview"
 

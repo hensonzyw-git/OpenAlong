@@ -3,10 +3,10 @@ import os
 import re
 
 from fastapi.testclient import TestClient
+from vault_fixture import restored_copy
 
 from personal_open_platform.hub import memory, projects, services
 from personal_open_platform.hub.admin import create_admin
-from personal_open_platform.hub.cli import backup
 from personal_open_platform.hub.store import Hub
 
 
@@ -116,7 +116,10 @@ def test_console(tmp_path):
         assert rule(post(**grant)).count("checked") == 0
         reset = rule(post(**grant, inherit="yes"))
         assert "继承集合" in reset and reset.count("checked") == 3
-        assert post(op="export", mid=r["id"]).json()["items"][0]["value"] == "繁体"
+        selection = re.search(
+            r["id"] + r"\.[0-9]+\.[a-f0-9]{64}", c.get("/?tab=memory").text
+        )[0]
+        assert post(op="export", mid=selection).json()["items"][0]["value"] == "繁体"
         sid = services.connect(
             hub,
             {},
@@ -144,9 +147,7 @@ def test_console(tmp_path):
         post(op="logout")
         assert post(op="export", mid=r["id"]).status_code == 401
     folder = tmp_path / "restore"
-    folder.mkdir()
-    backup(tmp_path, folder / "hub.sqlite3")
-    restored = Hub(folder)
+    restored = restored_copy(hub, folder)
     assert (
         memory.export_memories(restored, owner, [r["id"]])["items"][0]["value"]
         == "繁体"

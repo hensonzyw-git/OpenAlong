@@ -4,16 +4,15 @@ import asyncio
 import html
 import json
 import re
-import sqlite3
 
 import pytest
 from fastapi.testclient import TestClient
 from test_continuous import Domain
 from test_hub import OWNER
+from vault_fixture import daily_snapshot, restored_copy
 
 from personal_open_platform.hub import (
     admin,
-    cli,
     consolidation,
     deepseek,
     entry,
@@ -383,8 +382,7 @@ def test_backup_never_replays_authorization_or_preview(tmp_path, continuous):
     assert job
     dest = tmp_path / "snapshot"
     dest.mkdir()
-    cli.backup(hub.path.parent, dest / "hub.sqlite3")
-    with sqlite3.connect(dest / "hub.sqlite3") as db:
+    with daily_snapshot(hub, dest / "check.oa") as db:
         assert db.execute("SELECT DISTINCT state FROM model_scopes").fetchall() == [
             ("restored",)
         ]
@@ -394,7 +392,7 @@ def test_backup_never_replays_authorization_or_preview(tmp_path, continuous):
             None,
         )
     assert e.row()["state"] == "sending"
-    copy = Hub(dest)
+    copy = restored_copy(hub, dest)
     worker = semantic.Organizer(
         copy, OWNER, "test-account", e.api, lambda: e.t + semantic.WEEK
     )
@@ -424,8 +422,7 @@ def test_preview_and_backup_release_only_unsent_units(example, tmp_path):
     assert quote["requests"] == quote["covered"] == 1
     dest = tmp_path / "snapshot"
     dest.mkdir()
-    cli.backup(e.hub.path.parent, dest / "hub.sqlite3")
-    copied = Hub(dest)
+    copied = restored_copy(e.hub, dest)
     worker = semantic.Organizer(copied, OWNER, "test-account", e.api, lambda: e.t)
     assert not asyncio.run(worker.step())
     p = worker.preview(cap=LIMIT, monthly=LIMIT, **opts)

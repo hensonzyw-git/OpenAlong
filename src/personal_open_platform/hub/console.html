@@ -41,7 +41,7 @@
 {% endif %}
 {% if review.due %}<div class="notice"><a href="/?tab=memory">待本人核对的记忆分歧 · {{review.due|length}} 组</a></div>{% endif %}
 {% if ai_due %}<div class="notice"><a href="/?tab=organize">待核对的语义建议 · {{ai_due}} 条</a></div>{% endif %}
-{% if restricted %}<p>个人记忆和共享权限请到官网查看。此处可管理项目和服务的授权。</p>
+{% if restricted %}<p>个人记忆和共享权限请到本实例的网站查看。此处可管理项目和服务的授权。</p>
 {% elif continuous %}<p>在对应设备登录并同意后，在下方分配数据权限。成功的业务调用（含定时任务）会顺延该端的 90 天期限。</p>{% else %}
 <div class="box"><h3>连接一个客户端</h3>
 {% if mcp_url %}<p class="space">平台统一入口 · Streamable HTTP</p><code>{{mcp_url}}</code>
@@ -96,7 +96,7 @@
 <details><summary>更正、查看版本或删除</summary>
 <form method="post">{{fields('save')}}<input type="hidden" name="mid" value="{{m.id}}"><input type="hidden" name="version" value="{{m.version}}"><textarea name="value" required>{{m.value}}</textarea><label><input type="checkbox" name="confirm" value="yes">确认敏感内容仅单独授权</label><button>更新</button></form>
 {% for r in history if r.memory==m.id and r.version!=m.version %}<form method="post" class="rule">{{fields('restore')}}<input type="hidden" name="mid" value="{{m.id}}"><input type="hidden" name="version" value="{{m.version}}"><input type="hidden" name="restore" value="{{r.version}}"><small>v{{r.version}} · {{r.changed|stamp}} · {{r.source}}</small><span>{{r.value}}</span><label><input type="checkbox" name="confirm" value="yes">确认敏感内容</label><button class="quiet">恢复为新版本</button></form>{% endfor %}
-<form method="post">{{fields('delete')}}<input type="hidden" name="mid" value="{{m.id}}"><input type="hidden" name="version" value="{{m.version}}"><label><input type="checkbox" required>同时清除全部历史版本</label><button class="danger">删除此条</button></form></details></section>{% endfor %}
+<form method="post">{{fields('delete')}}<input type="hidden" name="mid" value="{{m.id}}"><input type="hidden" name="version" value="{{m.version}}"><input type="hidden" name="preview" value="{{m.impact.token}}"><p>将清除 {{m.impact.history}} 个版本及关联别名、候选和 {{m.impact.drafts}} 份迁入材料。本实例的加密备份从生成起最多七天有效，过期后禁止恢复并由部署者负责清理，已下载的副本不受影响。</p><label><input type="checkbox" name="confirm" value="yes" required>同时清除全部历史版本</label><button class="danger">删除此条</button></form></details></section>{% endfor %}
 
 {% elif tab=='organize' %}
 {% include 'semantic.html' %}
@@ -104,9 +104,9 @@
 {% include 'transfer.html' %}
 <p class="sub">需要比较不同说法时，可到<a href="/?tab=organize">语义整理</a>单独选择本批允许发送的片段。导入本身不会调用模型。</p>
 <h2>导出可迁移副本</h2><form class="box" method="post">{{fields('export')}}
-{% for m in memories %}<label><input type="checkbox" name="mid" value="{{m.id}}">{{m.collection}} / {{m.topic}}</label>{% else %}<span>暂无记忆</span>{% endfor %}
+{% for m in memories %}<label><input type="checkbox" name="mid" value="{{m.impact.token}}">{{m.collection}} / {{m.topic}}</label>{% else %}<span>暂无记忆</span>{% endfor %}
 <select name="format" aria-label="副本格式"><option value="pop.memory/1">v1 · 兼容的有效值</option><option value="pop.memory/2">v2 · 含别名和适用条件</option></select>
-<button>下载所选 JSON</button></form>
+<p>下载的文件可直接阅读，请妥善保管。</p><button>下载所选 JSON</button></form>
 {% elif tab=='projects' %}
 <p class="sub">提议与批准分别保留。导出的记录不包含知识库原文。</p>
 <form method="post" class="box">{{fields('project')}}<input required name="title" placeholder="项目名"><input required class="wide" name="goal" placeholder="项目目标"><input required name="stage" placeholder="当前阶段"><label><input name="reviews" type="checkbox" value="git">仅用本地 Git 评审清单批准，全部项目读者可见</label><button>创建项目</button></form>

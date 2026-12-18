@@ -144,7 +144,7 @@ def test_portable_copy_is_bound_to_selection_and_current_user(domain):
     )
     g = next(x for x in view(u)["results"] if x["value"] == "案例")
     mid = g["id"]
-    selected = mid + ".1"
+    selected = re.search(mid + r"\.1\.[a-f0-9]{64}", saved.text)[0]
     assert selected in saved.text
     exported = multipart(u, "export", mid=selected)
     assert exported.status_code == 200
@@ -332,7 +332,9 @@ def test_withheld_material_stays_private_and_exclusion_preserves_totals(domain):
     assert post(u, "sensitive", confirm="yes", **fresh).status_code == 200
     assert not read(d, key, "住址")
     result = view(u)["results"][0]
-    downloaded = post(u, "export", mid=result["id"] + ".1")
+    preview = u.http.get("/console/memory").text
+    selected = re.search(result["id"] + r"\.1\.[a-f0-9]{64}", preview)[0]
+    downloaded = post(u, "export", mid=selected)
     (entry,) = downloaded.json()["entries"]
     assert entry["sensitive"] and entry["value"] == "合成示例"
     assert (

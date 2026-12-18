@@ -2,10 +2,12 @@
 
 import asyncio
 import json
+import sqlite3
 import threading
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, urlsplit
 
+from cryptography.exceptions import InvalidTag
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
@@ -215,6 +217,10 @@ class Site:
 
     def page(self, token, tab, q="", **kw):
         data = view.snapshot(self.hub, self.endpoints, token, tab, q)
+        if tab == "home":
+            from .diagnostics import personal
+
+            data["diagnostic_rows"] = personal(self.hub, data["user"]["owner"])
         if self.memory_console:
             console_memory.decorate(self, token, data)
         return render(**data, memory_console=self.memory_console, **kw)
@@ -314,6 +320,19 @@ class Site:
         op = f.get("op")
         tab = f.get("tab", "home")
         require(tab in view.PAGES)
+        if op in ("disable", "enable"):
+            csrf = f.get("csrf", "")
+            owner, _, _ = self.verify(token, csrf)
+            a.manage_access(
+                hub,
+                token,
+                csrf,
+                owner,
+                f.get("target", ""),
+                op == "enable",
+                bool(f.get("confirm")),
+            )
+            return redirect("/console/" + tab)
         if tab == "admin":
             with hub.db() as db:
                 a.session(db, token, f.get("csrf", ""), admin=True)
@@ -414,7 +433,7 @@ class Site:
                 db,
                 token,
                 f.get("csrf", ""),
-                admin=op in ("invite", "cancel_invite", "enable", "disable"),
+                admin=op in ("invite", "cancel_invite"),
             )
             target = f.get("target")
             if op == "account_rule":
@@ -435,9 +454,6 @@ class Site:
                     ).rowcount
                 )
                 a.log(db, owner, op, target)
-            elif op in ("enable", "disable"):
-                require(f.get("confirm"))
-                a.set_enabled(db, owner, target, op == "enable")
             elif op in ("create", "rotate", "recover"):
                 host = None if op == "create" else clean(target)
                 require(
@@ -542,7 +558,56 @@ def create_site(
             cookie(response, LANGUAGE, request.query_params["lang"], 365 * 86400)
         else:
             request.state.zh = request.cookies.get(LANGUAGE) == "zh"
-            response = await call_next(request)
+            from time import monotonic
+
+            from . import diagnostics
+            from .store import uid
+
+            request.state.ref = uid()
+            began = monotonic()
+            try:
+                response = await call_next(request)
+            except Exception as exc:  # noqa: BLE001 -- no raw exception details in the HTTP response.
+                request.state.problem = diagnostics.failure(exc)
+                response = JSONResponse(
+                    {"error": request.state.problem, "request_id": request.state.ref},
+                    503,
+                )
+            owner = None
+            if request.url.path.startswith(("/console", "/actions", "/login")):
+                problem = getattr(request.state, "problem", None)
+                # Do not reopen a failed store just to attribute a diagnostic.
+                if problem != "integrity_failed" and request.cookies.get(COOKIE):
+                    try:
+                        with hub.db() as db:
+                            owner = a.session(db, request.cookies[COOKIE])["owner"]
+                    except (Fault, ValueError, OSError, sqlite3.Error, InvalidTag):
+                        pass
+                outcome = problem or ("ok" if response.status_code < 400 else "failed")
+                operation = {
+                    "/login": "console.login",
+                    "/actions/transfer": "console.transfer",
+                }.get(request.url.path, "console")
+                if getattr(request.state, "approval", False):
+                    operation = "console.approval"
+                stage = (
+                    "storage"
+                    if problem == "integrity_failed"
+                    else "approval"
+                    if operation == "console.approval"
+                    else "console"
+                )
+                diagnostics.record(
+                    hub,
+                    owner,
+                    operation,
+                    stage,
+                    outcome,
+                    error=problem,
+                    ref=request.state.ref,
+                    elapsed=round(1000 * (monotonic() - began)),
+                )
+            response.headers["X-Request-Id"] = request.state.ref
         response.headers.update(
             {
                 "Cache-Control": "no-store",
@@ -566,6 +631,7 @@ def create_site(
 
     @app.exception_handler(Fault)
     async def fault(request, exc):
+        request.state.problem = exc.code
         if request.url.path == "/login":
             code = exc.code if exc.code in MESSAGES else "signin_unavailable"
             payload = {"code": code, "message": MESSAGES[code]}
@@ -583,6 +649,7 @@ def create_site(
             if english
             else MESSAGES.get(exc.code, "操作未完成，请核对当前状态后重试。"),
             code=exc.code,
+            request_id=getattr(request.state, "ref", None),
             zh=not english,
         )
         result.status_code = exc.status
@@ -675,6 +742,7 @@ def create_site(
             cookie(result, COOKIE, new, 43200)
             cookie(result, BROWSER, "", 0)
             return result
+        request.state.approval = f.get("op") in ("decide", "correct", "note", "review")
         return await run_in_threadpool(site.post, token(request), f)
 
     if memory_console:

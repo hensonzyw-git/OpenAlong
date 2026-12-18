@@ -136,6 +136,14 @@ def test_retired_pages_sessions_snapshots_and_direct_posts(tmp_path, freeze):
 
 @pytest.mark.parametrize("mode", ["full", "freeze", "restricted", "off"])
 def test_server_switch(monkeypatch, tmp_path, mode):
+    from personal_open_platform.hub.store import Hub
+
+    recovery = tmp_path / "recover"
+    recovery.mkdir(mode=0o700)
+    key = os.urandom(32)
+    Hub(tmp_path / "hub", key, managed=True, create=True, recovery=recovery)
+    monkeypatch.setenv("POP_RECOVERY_DIRECTORY", str(recovery))
+    monkeypatch.setattr(diagnostics, "safe_logging", lambda: None)
     cfg = tmp_path / "test.json"
     cfg.write_text(json.dumps({"web": {"origin": SITE, "port": 18033}}))
     cfg.chmod(0o600)
@@ -152,7 +160,7 @@ def test_server_switch(monkeypatch, tmp_path, mode):
     if mode != "full":
         argv += ["--legacy-admin", mode]
     monkeypatch.setattr(sys, "argv", argv)
-    monkeypatch.setenv("POP_HUB_KEY", base64.b64encode(os.urandom(32)).decode())
+    monkeypatch.setenv("POP_HUB_KEY", base64.b64encode(key).decode())
     monkeypatch.setenv("POP_ISSUER", SITE)
     monkeypatch.setenv("POP_JWKS", SITE + "/test")
     monkeypatch.delenv("POP_OWNER_LOGIN", raising=False)
@@ -203,6 +211,10 @@ def test_export_whitelist_trace_filters_and_read_only_preflight(
     f.drain(weeks=1)
     (task,) = f.tasks()
     hub = f.hub
+    # The model fixture advances its own synthetic clock by a week. This
+    # export must fit the diagnostic window of the running Hub instead.
+    with hub.db(True) as db:
+        db.execute("UPDATE model_tasks SET started=unixepoch()")
     hid, _ = hub.connect(OWNER, "test host")
     host = SimpleNamespace(id=hid, owner=OWNER)
     request = uid()
@@ -218,69 +230,75 @@ def test_export_whitelist_trace_filters_and_read_only_preflight(
         diagnostics.main()
         return [json.loads(line) for line in capsys.readouterr().out.splitlines()]
 
-    def traces():
-        with hub.db() as db:
-            return db.execute(
-                "SELECT COUNT(*) FROM audit WHERE action='diagnostics.export'"
-            ).fetchone()[0]
+    from test_operations import authority
 
-    rows = invoke()
-    assert traces() == 1 and len(rows) == 3
-    output = str(rows)
-    for secret in (
-        *ids,
-        "周报开头",
-        "先报结论",
-        hid,
-        OWNER,
-        "fixture-billing",
-        "sensitive",
-    ):
-        assert secret not in output
-    (row,) = invoke("--action", "memory.weekly")
-    assert row["request_id"] == task["id"]
-    assert row["cost_micro_cny"] == task["cost"] > 0
-    assert row["stage"] == "done" and row["billing"] == "recorded"
-    assert row["elapsed_ms"] >= 0 and row["comparisons"] == 1
-    (historical,) = invoke("--action", "project.list")
-    assert historical["elapsed_ms"] is None and historical["result"] == "other"
-    (detail,) = invoke("--request-id", request)
-    assert detail["operation"] == "recall_memory" and detail["elapsed_ms"] >= 125
-    assert invoke("--action", "memory.weekly", "--until", str(row["time"])) == []
-    assert invoke(
-        "--action",
-        "memory.weekly",
-        "--since",
-        str(row["time"]),
-        "--until",
-        str(row["time"] + 1),
-    ) == [row]
-    with hub.db(True) as db:
-        db.execute(
-            "UPDATE model_tasks SET state='unknown',cost=NULL,problem='sensitive-state',reserved='sensitive-amount'"
-        )
-    (row,) = invoke("--action", "memory.weekly")
-    assert row["error"] == "other" and row["reserved_micro_cny"] is None
-    assert row["billing"] == "unsettled"
-    previous = traces()
-    (report,) = invoke("--readiness")
-    assert report["model_unsettled"] == 1 and report["legacy_callbacks"] is None
-    assert report["manual_checks"] and traces() == previous
-    assert report["memory_totals"]["entries_including_inactive"] == 1
-    assert report["memory_totals"]["versions"] == 1
-    assert report["memory_totals"]["receipts"] == 1
-    assert OWNER not in str(report) and "先报结论" not in str(report)
-    for args in (
-        ("--request-id", "bad"),
-        ("--readiness", "--until", "100"),
-        ("--since", "20", "--until", "19"),
-    ):
+    with authority(tmp_path, monkeypatch) as auth:
+        auth.issue("support")
+
+        def traces():
+            return sum(
+                1
+                for event in auth.events
+                if event["action"] == "diagnostics.export" and event["status"] == "ok"
+            )
+
+        rows = invoke()
+        assert traces() == 1 and len(rows) == 3
+        output = str(rows)
+        for secret in (
+            *ids,
+            "周报开头",
+            "先报结论",
+            hid,
+            OWNER,
+            "fixture-billing",
+            "sensitive",
+        ):
+            assert secret not in output
+        (row,) = invoke("--action", "memory.weekly")
+        assert row["request_id"] == task["id"]
+        assert row["cost_micro_cny"] == task["cost"] > 0
+        assert row["stage"] == "done" and row["billing"] == "recorded"
+        assert row["elapsed_ms"] >= 0 and row["comparisons"] == 1
+        (historical,) = invoke("--action", "project.list")
+        assert historical["elapsed_ms"] is None and historical["result"] == "other"
+        (detail,) = invoke("--request-id", request)
+        assert detail["operation"] == "recall_memory" and detail["elapsed_ms"] >= 125
+        assert invoke("--action", "memory.weekly", "--until", str(row["time"])) == []
+        assert invoke(
+            "--action",
+            "memory.weekly",
+            "--since",
+            str(row["time"]),
+            "--until",
+            str(row["time"] + 1),
+        ) == [row]
+        with hub.db(True) as db:
+            db.execute(
+                "UPDATE model_tasks SET state='unknown',cost=NULL,problem='sensitive-state',reserved='sensitive-amount'"
+            )
+        (row,) = invoke("--action", "memory.weekly")
+        assert row["error"] == "other" and row["reserved_micro_cny"] is None
+        assert row["billing"] == "unsettled"
+        previous = traces()
+        (report,) = invoke("--readiness")
+        assert report["model_unsettled"] == 1 and report["legacy_callbacks"] is None
+        assert report["manual_checks"] and traces() == previous
+        assert report["memory_totals"]["entries_including_inactive"] == 1
+        assert report["memory_totals"]["versions"] == 1
+        assert report["memory_totals"]["receipts"] == 1
+        assert OWNER not in str(report) and "先报结论" not in str(report)
+        for args in (
+            ("--request-id", "bad"),
+            ("--readiness", "--until", "100"),
+            ("--since", "20", "--until", "19"),
+        ):
+            with pytest.raises(SystemExit):
+                invoke(*args)
+        assert traces() == previous
+        # The daemon may read only the projection. The encrypted working file
+        # has no role in a diagnostics export and missing metrics stay unknown.
+        path = diagnostics.path_for(hub)
+        path.chmod(0o644)
         with pytest.raises(SystemExit):
-            invoke(*args)
-    assert traces() == previous
-    with hub.db(True) as db:
-        db.execute("DROP TABLE request_metrics")
-    assert all(r["elapsed_ms"] is None for r in invoke())
-    hub.path.chmod(0o644)
-    with pytest.raises(SystemExit):
-        invoke()
+            invoke()

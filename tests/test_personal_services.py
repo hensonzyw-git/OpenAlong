@@ -11,6 +11,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 from test_hub import OWNER, auth, rpc
+from vault_fixture import restored_copy
 
 from personal_open_platform.hub import entry, services
 from personal_open_platform.hub.admin import create_admin
@@ -291,7 +292,6 @@ def test_service_profile_rejects_mismatched_config(tmp_path, key, action):
 def test_three_synthetic_clients_after_move(tmp_path, sign):
     """Existing daily profile. Simulate clients, never access their home directories."""
     from personal_open_platform.hub import projects
-    from personal_open_platform.hub.cli import backup
 
     source, target = tmp_path / "source", tmp_path / "target"
     target.mkdir()
@@ -332,8 +332,7 @@ def test_three_synthetic_clients_after_move(tmp_path, sign):
         assert rpc(client, c, "project_list", {})["projects"] == []
         assert rpc(client, a, "project_list", {})["projects"][0]["id"] == pid
         hub.revoke(OWNER, first)
-        backup(source, target / "hub.sqlite3")
-    with server(Hub(target)) as client:
+    with server(restored_copy(hub, target)) as client:
         assert mcp(client, "/mcp/", a).status_code == 403
         assert rpc(client, b, "project_list", {})["projects"][0]["id"] == pid
         assert rpc(client, c, "project_list", {})["projects"] == []
@@ -346,7 +345,6 @@ def test_three_synthetic_clients_after_move(tmp_path, sign):
 @pytest.mark.parametrize("key", CASES)
 def test_move_preserves_independent_grants_and_credentials(tmp_path, sign, key):
     """Restore both sides, including the encrypted, separately revocable delegation."""
-    from personal_open_platform.hub.cli import backup
     from personal_open_platform.hub.store import Fault
 
     action, scope, _ = CASES[key]
@@ -387,13 +385,11 @@ def test_move_preserves_independent_grants_and_credentials(tmp_path, sign, key):
     )
     platform.grant(OWNER, h, "service", linked, [action])
 
-    for name in ("platform", key):
-        dest = tmp_path / "restored" / name
-        dest.mkdir(parents=True)
-        backup(tmp_path / name, dest / "hub.sqlite3")
-        assert delegate.encode() not in (dest / "hub.sqlite3").read_bytes()
-    restored = Hub(tmp_path / "restored" / key, secrets[key])
-    moved = Hub(tmp_path / "restored" / "platform", secrets["platform"])
+    restored = restored_copy(private, tmp_path / "restored" / key)
+    moved = restored_copy(platform, tmp_path / "restored" / "platform")
+    for copy in (restored, moved):
+        assert delegate.encode() not in copy.path.read_bytes()
+        assert delegate.encode() not in (copy.path.parent / "daily.oa").read_bytes()
     with moved.db() as db:
         row = db.execute(
             "SELECT credential FROM services WHERE id=?", (linked,)

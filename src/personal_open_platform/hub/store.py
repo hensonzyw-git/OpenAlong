@@ -6,7 +6,7 @@ import os
 import secrets
 import sqlite3
 import time
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
@@ -146,50 +146,64 @@ class Host:
 
 
 class Hub:
-    def __init__(self, root: Path, key: bytes | None = None):
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    def __init__(
+        self,
+        root: Path,
+        key: bytes | None = None,
+        *,
+        managed=False,
+        recovery=None,
+        create=None,
+        content_key=None,
+    ):
+        from .protected import Repository
+
+        self.managed = managed
         self.path = root / "hub.sqlite3"
         self.checkpoint = root / ".authorization-checkpoint"
-        if self.path.is_symlink() or (key is not None and len(key) != 32):
-            raise ValueError("Invalid hub file or encryption key")
-        self.path.touch(mode=0o600, exist_ok=True)
-        os.chmod(self.path, 0o600)
+        if key is not None and len(key) != 32:
+            raise ValueError("Invalid hub encryption key")
         self.cipher = AESGCM(key) if key is not None else None
         self.continuous = None
         self.relay = None
         self.organizer = None
-        from . import consolidation, memory, semantic, weekly
+        self.storage = Repository(
+            root,
+            content_key if content_key is not None else key,
+            recovery=recovery,
+            managed=managed,
+            create=not managed if create is None else create,
+        )
 
-        with closing(sqlite3.connect(self.path)) as db:
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(
-                SCHEMA
-                + memory.SCHEMA
-                + consolidation.SCHEMA
-                + semantic.SCHEMA
-                + weekly.SCHEMA
-                + METRICS
-            )
-            memory.check_integrity(db)
+        if content_key is not None and key is not None:
+            # A valid content key only authenticates the outer archive. Fail
+            # before serving if the original provider key no longer works.
+            from .vault import verify_credentials
+
+            with self.db() as db:
+                verify_credentials(db, key)
 
     @contextmanager
-    def db(self, write=False):
-        with closing(sqlite3.connect(self.path, timeout=5)) as db:
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA foreign_keys=ON")
-            with db:
-                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-                tracking = write and self.continuous is not None
-                if tracking:
-                    require(
-                        self.checkpoint_matches(db),
-                        "authorization_checkpoint_mismatch",
-                        503,
-                    )
-                yield db
-                if tracking and not self.checkpoint_matches(db):
-                    self.save_checkpoint(db)
+    def db(self, write=False, *, initialize_continuous=False):
+        def after_commit(db):
+            from . import diagnostics
+
+            # Still under the writer locks. Never advance the independent
+            # authorization marker ahead of a durable, activated generation.
+            if (
+                initialize_continuous or self.continuous is not None
+            ) and not self.checkpoint_matches(db):
+                self.save_checkpoint(db)
+            diagnostics.project(self, db)
+
+        with self.storage.transaction(write, after_commit) as db:
+            if write and self.continuous is not None:
+                require(
+                    self.checkpoint_matches(db),
+                    "authorization_checkpoint_mismatch",
+                    503,
+                )
+            yield db
 
     def checkpoint_matches(self, db):
         return (
@@ -199,18 +213,10 @@ class Hub:
         )
 
     def save_checkpoint(self, db):
-        # A crash between replacement and COMMIT fails closed on next startup.
-        tmp = self.checkpoint.with_suffix("." + uid())
-        try:
-            with os.fdopen(
-                os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w"
-            ) as f:
-                f.write(db.execute("SELECT marker FROM checkpoint").fetchone()[0])
-                f.flush()
-                os.fsync(f.fileno())
-            tmp.replace(self.checkpoint)
-        finally:
-            tmp.unlink(missing_ok=True)
+        from .protected import atomic
+
+        marker = db.execute("SELECT marker FROM checkpoint").fetchone()[0]
+        atomic(self.checkpoint, marker.encode())
 
     def seal(self, owner, ref, secret):
         require(self.cipher is not None, "key_required", 503)

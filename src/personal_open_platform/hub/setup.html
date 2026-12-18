@@ -38,6 +38,13 @@
       <a href="{{ '/install.md' if zh else '/install.en.md' }}">{{ '查看安装说明' if zh else 'Read the setup guide' }} ↗</a>
     </div>
   </section>
+  <section class="prompt-card" aria-labelledby="upgrade-heading">
+    <h3 id="upgrade-heading">{{ '升级本地插件' if zh else 'Update the local plugin' }}</h3>
+    <p id="upgrade">{{upgrade}}</p>
+    <div class="tools">
+      <button type="button" class="secondary" data-copy="upgrade">{{ '复制给 Agent' if zh else 'Copy prompt' }}</button>
+    </div>
+  </section>
   <p role="status" id="copied"></p>
   <section class="choices">
     <h2>{{ '选择你的客户端' if zh else 'Choose your client' }}</h2>
@@ -115,6 +122,7 @@
       </section>
     </div>
   </section>
+  <p class="release-source">{{source}}{% if not trust %}{{ '未建立签名信任，仅支持手动安装。' if zh else 'No signing trust established. Manual installation only.' }}{% endif %}</p>
   <noscript>{{ '请选择上方文字手动复制，或打开安装说明查看各端步骤。' if zh else 'Copy the text above manually or open the setup guide for client instructions.' }}</noscript>
   <footer>{% if zh %}权限由你在 <a href="/console">Console</a> 统一管理。需要停止某个 Agent 的访问时，请断开它的连接。{% else %}Manage permissions in the <a href="/console">Console</a>. Disconnect an agent to revoke its access.{% endif %}</footer>
 </main>

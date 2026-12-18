@@ -4,7 +4,7 @@ Description=OpenAlong personal MCP hub and owner console
 [Service]
 Type=simple
 WorkingDirectory=%h/OpenAlong
-ExecStart=%h/OpenAlong/.venv/bin/openalong --login-file %h/.config/openalong/owner.secret
+ExecStart=%h/OpenAlong/.venv/bin/openalong --home %h/.local/share/openalong --key-file %h/.config/openalong/hub.key --recovery-directory %h/.local/state/openalong-recovery --login-file %h/.config/openalong/owner.secret
 UMask=0077
 Restart=on-failure
 RestartSec=5

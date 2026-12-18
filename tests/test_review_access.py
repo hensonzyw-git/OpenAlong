@@ -1,19 +1,17 @@
 """Consent settings on independent synthetic OpenAlong and KB databases."""
 
 import re
-import sqlite3
-from contextlib import closing
 from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
 from test_continuous import OWNER, PERSONAL, SUB, Domain
 from test_web_console import ROOT, Browser, extract, install_test_login
+from vault_fixture import daily_snapshot
 
 from personal_open_platform.hub import (
     accounts,
     admin,
-    cli,
     entry,
     review,
     services,
@@ -290,14 +288,12 @@ def test_checkpoint_and_backup_do_not_restore_consent(tmp_path):
     assert old != d.hub.checkpoint.read_text()
     d.restart()
     assert licenses(d)
-    path = tmp_path / "copy.sqlite3"
-    cli.backup(d.root, path)
 
     def empty(db):
         for table in ("write_rights", "review_licenses", "review_prompts"):
             assert not db.execute(f"SELECT 1 FROM {table}").fetchone()
 
-    with closing(sqlite3.connect(path)) as snapshot:
+    with daily_snapshot(d.hub, tmp_path / "copy.oa") as snapshot:
         empty(snapshot)
     d.hub.checkpoint.write_text(old)
     d.restart()

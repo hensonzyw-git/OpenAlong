@@ -2,11 +2,13 @@
 """OpenAlong installer, local project inventory, and evidence hooks. Python 3.11+.
 
 This module is also distributed as openalong.py. It uses only the standard
-library. The connector owns all network and credential handling.
+library. The connector owns all authenticated network access.
 """
 
 import argparse
+import ast
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -17,20 +19,25 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
 
-VERSION = "0.1.0"
+if __package__:
+    from . import plugin_update as updates
+
+VERSION = "0.3.0"
+WEB = ""
+ROOT_PEM = ""
+CONNECTOR_SHA256 = ""
 NATIVE = ("codex", "claude")
 EXPORT = (*NATIVE, "qwenwork", "workbuddy")
 CONNECTOR = "openalong_connect.pyz"
 MARKET = "openalong-local"
 PLUGIN = "openalong@" + MARKET
-# Filled in by setup_site.release. A source checkout has no default service.
 URL = ""
-CONNECTOR_SHA256 = ""
 SHA = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 MCP_TOOL = (
     r"mcp__(?:codex_apps__|plugin_openalong_|plugin:openalong:)?"
@@ -559,7 +566,37 @@ def hook(host, data):
         return context(name, reason)
 
 
-def plugin_files(host, mode="remote", bridge=None, *, target=None):
+def installer_bytes(web=None, resource=None, root=None, connector_sha256=None):
+    """Assemble a standalone script at build time. Installed copies are already complete."""
+    script = Path(__file__).read_bytes()
+    if not __package__:
+        return script
+    marker = b"if __package__:\n    from . import plugin_update as updates\n"
+    if script.count(marker) != 1:
+        raise ValueError("missing_update_module")
+    script = script.replace(
+        marker,
+        Path(updates.__file__).read_bytes() + b"\nupdates = sys.modules[__name__]\n",
+    )
+    for name, value in (
+        ("WEB", web),
+        ("URL", resource),
+        ("ROOT_PEM", root),
+        ("CONNECTOR_SHA256", connector_sha256),
+        ("VERSION", VERSION),
+    ):
+        if value is not None:
+            script = re.sub(
+                rb"^" + name.encode() + rb" = .*?$",
+                lambda _, n=name, v=value: (n + " = " + repr(v)).encode(),
+                script,
+                count=1,
+                flags=re.MULTILINE,
+            )
+    return script
+
+
+def plugin_files(host, mode="remote", bridge=None, *, script=None, resource=None):
     if host not in EXPORT:
         raise ValueError("unknown_host")
     folder = {"codex": ".codex-plugin", "workbuddy": ".codebuddy-plugin"}.get(
@@ -585,10 +622,9 @@ def plugin_files(host, mode="remote", bridge=None, *, target=None):
         }
         hooks["PostToolUse"][0]["matcher"] = "^" + MCP_TOOL + "$"
         files["hooks/hooks.json"] = compact({"hooks": hooks}).encode()
-    url, script = target or (URL, Path(__file__).read_bytes())
-    if not url:
+    if not (resource or URL):
         raise ValueError("instance_package_required")
-    files["openalong.py"] = script
+    files["openalong.py"] = script or installer_bytes(resource=resource or URL)
     if mode != "existing":
         entry = (
             {
@@ -596,7 +632,7 @@ def plugin_files(host, mode="remote", bridge=None, *, target=None):
                 "args": ["-I", str(bridge), "serve", "--host", host],
             }
             if mode == "bridge"
-            else {"type": "http", "url": url}
+            else {"type": "http", "url": resource or URL}
         )
         files[".mcp.json"] = compact({"mcpServers": {"openalong": entry}}).encode()
         if host == "codex":
@@ -607,7 +643,7 @@ def plugin_files(host, mode="remote", bridge=None, *, target=None):
     return files
 
 
-def marketplace(host, mode="remote", bridge=None, *, target=None):
+def marketplace(host, mode="remote", bridge=None, **options):
     item = {
         "name": "openalong",
         "source": "./plugins/openalong",
@@ -625,13 +661,17 @@ def marketplace(host, mode="remote", bridge=None, *, target=None):
         index["owner"] = {"name": "OpenAlong"}
     return {folder + "/marketplace.json": compact(index).encode()} | {
         "plugins/openalong/" + name: contents
-        for name, contents in plugin_files(host, mode, bridge, target=target).items()
+        for name, contents in plugin_files(host, mode, bridge, **options).items()
     }
 
 
-def plugin_zip(host, *, target=None):
+def plugin_zip(host, **options):
     """Deterministic, credential-free packages for manual import, not linked installs."""
-    files = (plugin_files if host == "qwenwork" else marketplace)(host, target=target)
+    files = (
+        plugin_files(host, **options)
+        if host == "qwenwork"
+        else marketplace(host, **options)
+    )
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as bundle:
         for name, body in sorted(files.items()):
@@ -699,8 +739,18 @@ def client_state(host, root):
 
 
 def invoke(host, *args):
+    binary = shutil.which(host)
+    if not binary or not Path(binary).is_absolute():
+        raise ValueError("client_cli_required_or_export_package")
+    executable = Path(binary).resolve(strict=True)
+    if (
+        executable.stat().st_uid not in (0, os.getuid())
+        or executable.stat().st_mode & 0o022
+    ):
+        raise ValueError("untrusted_client_cli")
     result = subprocess.run(
-        [host, "plugin", *args],
+        [str(executable), "plugin", *args],
+        cwd=Path.home(),
         capture_output=True,
         stdin=subprocess.DEVNULL,
         timeout=60,
@@ -723,65 +773,766 @@ def hashes(directory):
     return files
 
 
+def update_home(host):
+    root = private_folder(Path.home() / ".openalong", parent=True)
+    return private_folder(private_folder(root / "updates") / host)
+
+
+def instance_home(host):
+    return private_folder(update_home(host) / digest(compact([WEB, URL])))
+
+
+def source_values(raw):
+    """Extract literal constants only; never import the old installation."""
+    result = {}
+    if len(raw) > updates.MAX_COMPONENT:
+        raise ValueError("unverified_plugin_source")
+    for statement in ast.parse(raw).body:
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            key = getattr(statement.targets[0], "id", None)
+            if key in (
+                "VERSION",
+                "WEB",
+                "URL",
+                "ORIGIN",
+                "ROOT_PEM",
+                "PACKAGE_VERSION",
+                "RESOURCE",
+                "CONNECTOR_SHA256",
+            ):
+                if key in result:
+                    raise ValueError("unverified_plugin_source")
+                value = statement.value
+                if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                    result[key] = value.value
+                    continue
+                # Earlier self-hosted releases used a bound RESOURCE. Only
+                # recognize the two published expressions, never evaluate code.
+                if (
+                    key == "ORIGIN"
+                    and "RESOURCE" in result
+                    and ast.dump(value)
+                    == ast.dump(
+                        ast.parse('RESOURCE.removesuffix("/mcp/")', mode="eval").body
+                    )
+                ):
+                    result[key] = result["RESOURCE"].removesuffix("/mcp/")
+                elif (
+                    key == "RESOURCE"
+                    and "ORIGIN" in result
+                    and ast.dump(value)
+                    == ast.dump(ast.parse('ORIGIN + "/mcp/"', mode="eval").body)
+                ):
+                    result[key] = result["ORIGIN"] + "/mcp/"
+                else:
+                    raise ValueError("unverified_plugin_source")
+    return result
+
+
+def bridge_origin(source):
+    with zipfile.ZipFile(source) as bundle:
+        names = bundle.namelist()
+        if len(names) != len(set(names)):
+            raise ValueError("invalid_bridge")
+        name = "client/openalong_connect.py"
+        if bundle.getinfo(name).file_size > updates.MAX_COMPONENT:
+            raise ValueError("invalid_bridge")
+        values = source_values(bundle.read(name))
+        resource = values["ORIGIN"] + "/mcp/"
+        if values.get("RESOURCE", resource) != resource:
+            raise ValueError("unverified_bridge")
+        return resource, values.get("PACKAGE_VERSION")
+
+
+def scan_overrides(host, mode):
+    # Read declarations, never spawn a different MCP server or probe its login.
+    base = config_dir(host)
+    files = []
+    contexts = []
+    if host == "claude":
+        projects = claude_state().get("projects", {})
+        configs = read_config(base / "settings.json")
+        records = read_config(base / "plugins/installed_plugins.json").get(
+            "plugins", {}
+        )
+        if len(records.get(PLUGIN, [])) != 1:
+            raise ValueError("ambiguous_plugin_registration")
+        for name, entries in records.items():
+            if name != PLUGIN and configs.get("enabledPlugins", {}).get(name):
+                for entry in entries:
+                    plugin = Path(entry["installPath"])
+                    files.extend(
+                        [plugin / ".mcp.json", plugin / ".claude-plugin/plugin.json"]
+                    )
+        for directory in (Path.cwd(), *Path.cwd().parents):
+            contexts.append(projects.get(str(directory), {}))
+            files.extend(
+                [
+                    directory / ".mcp.json",
+                    directory / ".claude/settings.local.json",
+                    directory / ".claude/settings.json",
+                ]
+            )
+        files += [
+            Path("/Library/Application Support/ClaudeCode/managed-mcp.json"),
+            Path("/etc/claude-code/managed-mcp.json"),
+        ]
+        contexts += [configs, read_config(base / "settings.local.json")]
+    else:
+        config = read_config(base / "config.toml")
+        for name, item in config.get("plugins", {}).items():
+            if name == PLUGIN or not item.get("enabled"):
+                continue
+            plugin, sep, source = name.partition("@")
+            if not sep or not all(
+                re.fullmatch(r"[\w.-]+", x) and x not in (".", "..")
+                for x in (plugin, source)
+            ):
+                raise ValueError("ambiguous_plugin_registration")
+            for directory in (base / "plugins/cache" / source / plugin).glob("*"):
+                files.extend(
+                    [directory / ".mcp.json", directory / ".codex-plugin/plugin.json"]
+                )
+        files += [
+            directory / ".codex/config.toml"
+            for directory in (Path.cwd(), *Path.cwd().parents)
+            if directory / ".codex" != base
+        ]
+        files += [Path("/etc/codex/config.toml"), Path("/etc/codex/requirements.toml")]
+        contexts.extend(config.get("profiles", {}).values())
+        if mode == "existing":
+            item = config["mcp_servers"]["openalong"]
+            if "command" in item:
+                args = item["args"]
+                if (
+                    args[4] != "--profiles"
+                    or len(args) != 10
+                    or not Path(args[5]).is_absolute()
+                ):
+                    raise ValueError("unverified_desktop_profile")
+                if read_config(Path(args[5]))[host]["openalong"]["url"].rstrip(
+                    "/"
+                ) != URL.rstrip("/"):
+                    raise ValueError("wrong_release_instance")
+    for path in files:
+        if path.is_symlink():
+            raise ValueError("unsafe_project_config")
+        if path.is_file():
+            config = read_config(path)
+            contexts.append(config)
+            ref = config.get("mcpServers")
+            if (
+                isinstance(ref, str)
+                and path.name == "plugin.json"
+                and ref != "./.mcp.json"
+            ):
+                raise ValueError("unverified_plugin_source")
+    for obj in contexts:
+        for name in ("mcpServers", "mcp_servers"):
+            entries = obj.get(name, {})
+            if isinstance(entries, dict) and "openalong" in entries:
+                raise ValueError("duplicate_openalong_connection")
+        if (
+            PLUGIN in obj.get("enabledPlugins", {})
+            and obj.get("enabledPlugins", {}).get(PLUGIN) is False
+        ):
+            raise ValueError("plugin_disabled")
+        if PLUGIN in obj.get("plugins", {}) or any(
+            k in obj
+            for k in (
+                "strictKnownMarketplaces",
+                "allowedMcpServers",
+                "deniedMcpServers",
+            )
+        ):
+            raise ValueError("managed_update_requires_review")
+
+
+def checked_source(folder, host, receipt, mode):
+    scan_overrides(host, mode)
+    script = folder / "plugins/openalong/openalong.py"
+    old = source_values(script.read_bytes())
+    if old.get("VERSION") != receipt["version"] or old.get("URL") != URL:
+        raise ValueError("wrong_release_instance")
+    if "WEB" in old and old["WEB"] != WEB:
+        raise ValueError("wrong_release_instance")
+    if receipt.get("resource", URL) != URL or receipt.get("origin", WEB) != WEB:
+        raise ValueError("wrong_release_instance")
+    if mode == "existing" and (script.parent / ".mcp.json").exists():
+        raise ValueError("duplicate_openalong_connection")
+    if mode == "bridge":
+        raw = read_config(script.parent / ".mcp.json")["mcpServers"]["openalong"]
+        if raw["args"] != ["-I", str(folder / CONNECTOR), "serve", "--host", host]:
+            raise ValueError("unverified_bridge")
+        if (
+            old.get("CONNECTOR_SHA256")
+            and updates.sha256_hex((folder / CONNECTOR).read_bytes())
+            != old["CONNECTOR_SHA256"]
+        ):
+            raise ValueError("unverified_bridge")
+        resource, package = bridge_origin(folder / CONNECTOR)
+        if resource != URL or package not in (None, receipt["version"]):
+            raise ValueError("unverified_bridge")
+    if receipt.get("publisher") and receipt["publisher"] != old.get("ROOT_PEM"):
+        raise ValueError("unverified_plugin_source")
+
+
+def update_summary(host, receipt):
+    if not receipt:
+        return {}
+    if not receipt.get("origin"):
+        return {"updates": "original_source_required"}
+    if receipt["origin"] != WEB or receipt.get("resource") != URL:
+        return {"updates": "different_instance"}
+    path = instance_home(host)
+    last = updates.read_update_file(path / "last.json")
+    observed = updates.read_update_file(path / "observed.json")
+    pending = (update_home(host) / "transaction.json").exists()
+    return {
+        "instance": WEB,
+        "resource": URL,
+        "update_policy": updates.read_update_file(path / "policy.json").get(
+            "policy", "remind"
+        ),
+        "updates": last.get("result", "unchecked")
+        if receipt.get("publisher")
+        else "trust_not_established",
+        "last_success": last.get("last_success"),
+        "available_version": last.get("package"),
+        "loaded_version": observed.get("version"),
+        "observed_at": observed.get("at"),
+        "verified_version": observed.get("verified"),
+        "release_notes": last.get("notes"),
+        "pending": pending,
+        "recovery": recovery_step(host) if pending else None,
+        "load_status": "loaded"
+        if observed.get("version") == receipt["version"]
+        else "pending_verification",
+    }
+
+
+def recovery_step(host):
+    return (
+        "重载后用原连接只读核对。若客户端仍无法加载新版，请退出该客户端，"
+        f"从本次更新包执行 uninstall --host {host} 后按原实例说明重新安装。"
+        "不要重放业务请求。"
+    )
+
+
+def bridge_step(host):
+    return (
+        "桥接仍在运行，当前连接保持不变。请在任务结束后退出使用该插件的所有会话。"
+        f"如仍未更新，从原实例的新版下载目录在独立终端执行 update --host {host}。"
+    )
+
+
+def verify_binding(host, receipt, *, source, trust_root):
+    if not WEB:
+        if receipt and receipt.get("origin"):
+            raise ValueError("original_source_required")
+        return
+    updates.validate_origins(WEB, URL)
+    if source is not None and source != WEB:
+        raise ValueError("wrong_release_instance")
+    if (
+        receipt
+        and ("origin" not in receipt or receipt.get("publisher") != ROOT_PEM)
+        and source != WEB
+    ):
+        raise ValueError("confirm_original_source")
+    if ROOT_PEM:
+        if (
+            receipt.get("publisher") != ROOT_PEM or trust_root
+        ) and trust_root != updates.fingerprint(ROOT_PEM):
+            raise ValueError("confirm_root_fingerprint")
+    elif receipt.get("publisher") or trust_root:
+        raise ValueError("publisher_required")
+
+
+def trusted_candidate(host, receipt, *, automatic=False, approve_changes=False):
+    if not ROOT_PEM:
+        if automatic:
+            raise ValueError("publisher_required")
+        return {}
+    folder = instance_home(host)
+    live = updates.latest_release(WEB, URL, ROOT_PEM, folder / "ledger.json")
+    if live["package"] != VERSION:
+        raise ValueError("download_current_version")
+    for name, path in (
+        ("openalong.py", Path(__file__)),
+        (CONNECTOR, Path(__file__).with_name(CONNECTOR)),
+    ):
+        payload = path.read_bytes()
+        desc = live["files"][name]
+        if (
+            path.is_symlink()
+            or len(payload) != desc["size"]
+            or updates.sha256_hex(payload) != desc["sha256"]
+        ):
+            raise ValueError("component_checksum_mismatch")
+    if (
+        receipt
+        and not compatible_update(receipt, live)
+        and (automatic or not approve_changes)
+    ):
+        raise ValueError("review_changed_permissions_and_hooks")
+    return live
+
+
+def compatible_update(receipt, live):
+    return (
+        (receipt["host"] + "/" + receipt["connection"]) in live["targets"]
+        and live["permissions"] == receipt.get("permissions", updates.UPDATE_SCOPE)
+        and live["hooks"]
+        == receipt.get("hooks", ["SessionStart", "PostToolUse", "Stop"])
+        and updates.version_tuple(receipt["version"])
+        >= updates.version_tuple(live["min_package"])
+    )
+
+
+def policy_auto(path):
+    return updates.read_update_file(path / "policy.json").get("policy") == "auto"
+
+
+def check_updates(host, receipt, *, event=None, hint=0):
+    if not receipt.get("publisher") or receipt["publisher"] != ROOT_PEM:
+        return {"status": "trust_not_established"}
+    if receipt.get("origin") != WEB or receipt.get("resource") != URL:
+        raise ValueError("wrong_release_instance")
+    folder = instance_home(host)
+    now = int(time.time())
+    status = folder / "last.json"
+    last = updates.read_update_file(status)
+    # Executable paths come only from this session's verified package.
+    last.pop("candidate", None)
+    advance = hint > max(last.get("sequence", 0), last.get("hint", 0))
+    recent = now - last.get("checked", 0)
+    if (
+        event
+        and not advance
+        and 0 <= recent < (300 if last.get("result") == "unknown" else 86400)
+    ) and not (event == "start" and policy_auto(folder) and last.get("staged")):
+        return last
+    last.update(checked=now, hint=max(hint, last.get("hint", 0)))
+    try:
+        live = updates.latest_release(WEB, URL, ROOT_PEM, folder / "ledger.json")
+        old = updates.version_tuple(receipt["version"])
+        new = updates.version_tuple(live["package"])
+        if old > new:
+            raise ValueError("plugin_downgrade")
+        if old == new and receipt.get("bundle") != live["bundle"]:
+            raise ValueError("same_version_different_bundle")
+        compatible = compatible_update(receipt, live)
+        result = (
+            "current"
+            if old == new
+            else "required"
+            if old < updates.version_tuple(live["min_package"])
+            else "available"
+            if compatible
+            else "review_required"
+        )
+        last.update(
+            sequence=live["sequence"],
+            package=live["package"],
+            result=result,
+            last_success=now,
+            notes=live["notes"],
+            security=live["security"],
+            permissions=live["permissions"],
+            hooks=live["hooks"],
+            staged=False,
+        )
+        updates.atomic_json(status, last)
+        if not (event and new > old and compatible and policy_auto(folder)):
+            return last
+        with updates.update_lock(update_home(host) / "download.lock"):
+            stage = private_folder(folder / live["bundle"])
+            if not list(stage.iterdir()):
+                with tempfile.TemporaryDirectory(dir=folder) as temporary:
+                    child = Path(temporary) / "package"
+                    child.mkdir(mode=0o700)
+                    updates.fetch_components(live, child)
+                    os.replace(child, stage)
+            for name, desc in live["files"].items():
+                path = stage / name
+                if (
+                    path.is_symlink()
+                    or updates.sha256_hex(path.read_bytes()) != desc["sha256"]
+                ):
+                    raise ValueError("component_checksum_mismatch")
+            last["staged"] = True
+            updates.atomic_json(status, last)
+            if event == "start" and policy_auto(folder):
+                # Revalidate trust after download. Never execute a command supplied by the server.
+                if (
+                    updates.latest_release(WEB, URL, ROOT_PEM, folder / "ledger.json")
+                    != live
+                ):
+                    raise ValueError("release_changed_while_downloading")
+                if not policy_auto(folder):
+                    return last
+                return {**last, "candidate": str(stage / "openalong.py")}
+        return last
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        http.client.HTTPException,
+        subprocess.SubprocessError,
+    ):
+        last.update(result="unknown", staged=False)
+        updates.atomic_json(status, last)
+        if event:
+            return last
+        raise
+
+
+def notify_update(host):
+    directory = instance_home(host)
+    seen = directory / "notified.json"
+    with updates.update_lock(directory / "notice.lock"):
+        last = updates.read_update_file(directory / "last.json")
+        if last.get("result") not in ("required", "available", "review_required"):
+            return None
+        latest = last["package"]
+        if latest == VERSION or latest == updates.read_update_file(seen).get("package"):
+            return None
+        updates.version_tuple(latest)
+        updates.atomic_json(seen, {"package": latest})
+        if last.get("staged") and last.get("bridge_active"):
+            return f"OpenAlong 本地插件 {latest} 已暂存。" + bridge_step(host)
+        return f"OpenAlong 本地插件 {latest} 已发布。请在本机检查更新，核对权限与重载要求。"
+
+
 @contextmanager
-def write_bundle(folder, host, mode, bridge):
+def bridge_idle(host):
+    # Keep the exclusive lock until the native command has completed. The
+    # connector holds a shared lock until outstanding requests are finished.
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(updates.update_lock(update_home(host) / "bridge.lock"))
+        except ValueError as exc:
+            if str(exc) == "update_busy":
+                raise ValueError("update_busy_bridge") from None
+            raise
+        yield
+
+
+def run_background(host, event, hint=0):
+    path = instance_home(host)
+    folder = Path.home() / ".openalong/setup" / host
+    receipt = read_config(folder / "receipt.json")
+    if not receipt or not ROOT_PEM:
+        return
+    if (
+        not all(client_state(host, folder))
+        or (update_home(host) / "transaction.json").exists()
+    ):
+        return
+    if receipt.get("version") != VERSION or hashes(folder) != receipt.get("files"):
+        raise ValueError("unmanaged_or_edited_files_preserved")
+    with updates.update_lock(update_home(host) / "check.lock"):
+        state = path / "last.json"
+        if event == "idle":
+            if (
+                receipt["connection"] != "bridge"
+                or not policy_auto(path)
+                or not updates.read_update_file(state).get("staged")
+            ):
+                return
+            event = "start"
+        if event == "start" and receipt["connection"] == "bridge":
+            try:
+                with bridge_idle(host):
+                    pass
+            except ValueError as exc:
+                if str(exc) != "update_busy_bridge":
+                    raise
+                # Check/download at normal intervals, without launching an
+                # installer until all bridge users have left.
+                event = "bridge"
+        result = check_updates(host, receipt, event=event, hint=hint)
+        if (
+            event == "bridge"
+            and result.get("staged")
+            and not result.get("bridge_active")
+        ):
+            updates.atomic_json(state, {**result, "bridge_active": True})
+    candidate = result.get("candidate")
+    if candidate and policy_auto(path):
+        checked_source(folder, host, receipt, receipt["connection"])
+        if receipt.get("client_cli") != shutil.which(host):
+            raise ValueError("client_changed")
+        subprocess.run(
+            [sys.executable, "-I", candidate, "update", "--host", host, "--automatic"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=True,
+            timeout=110,
+        )
+
+
+def observe_hook(host, data):
+    if not WEB:
+        return
+    event = data.get("hook_event_name")
+    if event not in ("SessionStart", "PostToolUse"):
+        return
+    folder = Path.home() / ".openalong/setup" / host
+    receipt = read_config(folder / "receipt.json")
+    if (
+        not receipt
+        or receipt.get("origin") != WEB
+        or receipt.get("publisher") != ROOT_PEM
+    ):
+        return
+    if updates.sha256_hex(Path(__file__).read_bytes()) != receipt.get("files", {}).get(
+        "plugins/openalong/openalong.py"
+    ):
+        return
+    path = instance_home(host)
+    evidence = path / "observed.json"
+    observed = updates.read_update_file(evidence)
+    if event == "SessionStart":
+        updates.atomic_json(
+            evidence,
+            {
+                "version": VERSION,
+                "at": int(time.time()),
+                "verified": observed.get("verified")
+                if observed.get("version") == VERSION
+                else None,
+            },
+        )
+        if ROOT_PEM:
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    "-I",
+                    str(Path(__file__).resolve()),
+                    "background",
+                    "--host",
+                    host,
+                    "--event",
+                    "start",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+    elif (
+        re.fullmatch(MCP_TOOL, data.get("tool_name", ""))
+        and data["tool_name"].endswith("list")
+        and isinstance(unpack(data.get("tool_response")).get("projects"), list)
+    ):
+        updates.atomic_json(
+            evidence, {"version": VERSION, "verified": VERSION, "at": int(time.time())}
+        )
+    return notify_update(host)
+
+
+def recover_update(folder, host, *, uninstall=False):
+    directory = update_home(host)
+    marker = directory / "transaction.json"
+    txn = updates.read_update_file(marker)
+    if not txn:
+        return
+    old = folder.parent / (host + ".previous")
+    current = read_config(folder / "receipt.json")
+    original = read_config(old / "receipt.json")
+    if (
+        txn.get("phase") == "committed"
+        and current == txn["new"]
+        and hashes(folder) == current["files"]
+    ):
+        marker.unlink()
+        return
+    if txn.get("phase") == "activating":
+        observed = updates.read_update_file(instance_home(host) / "observed.json")
+        if (
+            current == txn["new"]
+            and current["origin"] == WEB
+            and current["resource"] == URL
+            and current["publisher"] == ROOT_PEM
+            and hashes(folder) == current["files"]
+        ):
+            if uninstall:
+                # The owner may explicitly remove this verified installation.
+                # Keep the marker if a native removal command itself fails.
+                return
+            if (
+                all(client_state(host, folder))
+                and observed.get("verified")
+                == observed.get("version")
+                == current["version"]
+            ):
+                marker.unlink()
+                return
+        raise ValueError("check_native_plugin_before_recovery")
+    if txn.get("phase") != "prepared":
+        raise ValueError("unverified_update_files")
+    if original == txn["old"] and original and hashes(old) == original["files"]:
+        if folder.exists():
+            if current != txn["new"] or hashes(folder) != current["files"]:
+                raise ValueError("unverified_update_files")
+            folder.rename(folder.parent / (host + ".interrupted"))
+        old.rename(folder)
+    elif current != txn["old"] or hashes(folder) != current.get("files"):
+        raise ValueError("unverified_update_files")
+    marker.unlink()
+
+
+@contextmanager
+def write_bundle(folder, host, mode, bridge, *, live=None, precommit=None):
     files = marketplace(host, mode, bridge)
     if mode == "bridge":
         source = Path(__file__).with_name(CONNECTOR)
         if not source.is_file() or source.is_symlink():
             raise ValueError("download_matching_openalong_connect.pyz")
-        files[CONNECTOR] = source.read_bytes()
-        if hashlib.sha256(files[CONNECTOR]).hexdigest() != CONNECTOR_SHA256:
+        if (
+            CONNECTOR_SHA256
+            and updates.sha256_hex(source.read_bytes()) != CONNECTOR_SHA256
+        ):
             raise ValueError("download_matching_openalong_connect.pyz")
+        if bridge_origin(source) != (URL, VERSION):
+            raise ValueError("unverified_bridge")
+        files[CONNECTOR] = source.read_bytes()
     with tempfile.TemporaryDirectory(dir=folder.parent) as tmp:
         stage = Path(tmp) / "source"
         stage.mkdir(mode=0o700)
         for name, body in files.items():
             dest = stage / name
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(body)
-        (stage / "receipt.json").write_text(
-            compact(
+            with dest.open("xb") as out:
+                out.write(body)
+                out.flush()
+                os.fsync(out.fileno())
+        receipt = {
+            "version": VERSION,
+            "host": host,
+            "connection": mode,
+            "files": hashes(stage),
+            "origin": WEB,
+            "resource": URL,
+            "publisher": ROOT_PEM,
+            "client_cli": shutil.which(host),
+        }
+        if live:
+            receipt.update(
                 {
-                    "version": VERSION,
-                    "resource": URL,
-                    "host": host,
-                    "connection": mode,
-                    "files": hashes(stage),
+                    key: live[key]
+                    for key in ("bundle", "permissions", "hooks", "sequence")
                 }
-            ),
-            encoding="utf-8",
-        )
-        old = Path(tmp) / "old"
+            )
+            receipt["components"] = live["files"]
+        updates.atomic_json(stage / "receipt.json", receipt)
+        old = folder.parent / (host + ".previous")
+        marker = update_home(host) / "transaction.json"
+        txn = None
         if folder.exists():
-            folder.rename(old)
+            prior = read_config(folder / "receipt.json")
+            if old.is_symlink():
+                raise ValueError("unsafe_setup_path")
+            if old.exists():
+                if read_config(old / "receipt.json").get("files") != hashes(old):
+                    raise ValueError("edited_previous_plugin")
+                shutil.rmtree(old)
+            if precommit:
+                precommit()
+            txn = {
+                "old": prior,
+                "new": receipt,
+                "phase": "prepared",
+                "staging": Path(tmp).name,
+            }
+            updates.atomic_json(marker, txn)
+        activating = False
+
+        def begin_activation():
+            nonlocal activating
+            if txn:
+                updates.atomic_json(marker, {**txn, "phase": "activating"})
+                activating = True
+
         try:
+            if txn:
+                folder.rename(old)
+                updates.update_fsync(folder.parent)
             stage.rename(folder)
-            yield
+            updates.update_fsync(folder.parent)
+            yield begin_activation
+            if txn:
+                updates.atomic_json(marker, {**txn, "phase": "committed"})
+                marker.unlink()
         except BaseException:
-            if old.is_dir():
-                # On a failed native upgrade leave an older managed install usable.
+            if txn and not activating and old.is_dir():
                 if folder.exists():
                     folder.rename(stage)
                 old.rename(folder)
+                updates.update_fsync(folder.parent)
+                marker.unlink(missing_ok=True)
             raise
 
 
-def lifecycle(action, host, *, new_connection=False):
+def lifecycle(
+    action,
+    host,
+    *,
+    new_connection=False,
+    policy=None,
+    source=None,
+    trust_root=None,
+    automatic=False,
+    approve_changes=False,
+):
     if not URL:
         raise ValueError("instance_package_required")
+    base = Path.home() / ".openalong/setup"
+    if any(p.is_symlink() for p in (base, base.parent, base / host)):
+        raise ValueError("unsafe_setup_path")
+    mutable = action in ("install", "update", "uninstall")
+    with ExitStack() as stack:
+        if mutable:
+            directory = update_home(host)
+            stack.enter_context(updates.update_lock(directory / "installer.lock"))
+            if action == "uninstall":
+                stack.enter_context(bridge_idle(host))
+                recover_update(base / host, host, uninstall=True)
+            elif (directory / "transaction.json").exists():
+                with bridge_idle(host):
+                    recover_update(base / host, host)
+        return managed_lifecycle(
+            action,
+            host,
+            new_connection,
+            policy,
+            source,
+            trust_root,
+            automatic,
+            approve_changes,
+        )
+
+
+def managed_lifecycle(
+    action, host, new_connection, policy, source, trust_root, automatic, approve_changes
+):
     base = Path.home() / ".openalong" / "setup"
     folder = base / host
     bridge = folder / CONNECTOR
     if any(p.is_symlink() for p in (folder, base, base.parent)):
         raise ValueError("unsafe_setup_path")
     receipt = read_config(folder / "receipt.json")
+    if receipt and (
+        receipt.get("resource", URL) != URL or receipt.get("origin", WEB) != WEB
+    ):
+        raise ValueError("different_instance_preserved")
     if folder.exists() and (
         receipt.get("host") != host or hashes(folder) != receipt.get("files")
     ):
         raise ValueError("unmanaged_or_edited_files_preserved")
-    if receipt and receipt.get("resource") != URL:
-        raise ValueError("different_instance_preserved")
     registered, installed, enabled = client_state(host, folder)
     if (registered or installed) and not receipt:
         raise ValueError("unmanaged_install_preserved")
@@ -798,7 +1549,12 @@ def lifecycle(action, host, *, new_connection=False):
         if registered:
             invoke(host, "marketplace", "remove", MARKET)
         if receipt:
+            (update_home(host) / "transaction.json").unlink(missing_ok=True)
             shutil.rmtree(folder)
+            if receipt.get("origin") == WEB and receipt.get("resource") == URL:
+                updates.atomic_json(
+                    instance_home(host) / "policy.json", {"policy": "remind"}
+                )
         return {
             "status": "uninstalled" if receipt else "not_installed",
             "next": "本地插件移除后请重载。原有 MCP、账号数据和授权保留。请在 Console 的 Agent 连接中断开。",
@@ -810,18 +1566,42 @@ def lifecycle(action, host, *, new_connection=False):
     summary = {
         "host": host,
         "connection": mode,
-        "resource": URL,
         "installed_version": receipt.get("version"),
         "plugin_enabled": enabled,
         "source_registered": registered,
         "installation_found": installed,
     }
+    if action in ("check", "settings"):
+        if not installed or not receipt:
+            return {"status": "not_installed"}
+        if not enabled:
+            return {"status": "disabled"}
+        if action == "settings":
+            if receipt.get("origin") != WEB or not WEB:
+                raise ValueError("confirm_original_source")
+            if policy == "auto" and (
+                not ROOT_PEM or ROOT_PEM != receipt.get("publisher")
+            ):
+                raise ValueError("publisher_required")
+            if policy:
+                updates.atomic_json(
+                    instance_home(host) / "policy.json", {"policy": policy}
+                )
+            return update_summary(host, receipt)
+        with updates.update_lock(update_home(host) / "check.lock"):
+            return check_updates(host, receipt)
     if action == "doctor":
+        summary.update(update_summary(host, receipt))
         summary["scope"] = "user"
         summary["components"] = ["Skill", "Hooks"] + ([] if existing else ["stdio"])
         summary["source"] = MARKET
         summary["version"] = VERSION
-        if receipt and mode == "bridge":
+        if (
+            receipt
+            and mode == "bridge"
+            and receipt.get("origin") == WEB
+            and receipt.get("version") == VERSION
+        ):
             result = subprocess.run(
                 [sys.executable, "-I", str(bridge), "doctor", "--host", host],
                 stdin=subprocess.DEVNULL,
@@ -865,6 +1645,24 @@ def lifecycle(action, host, *, new_connection=False):
             "status": "authorized",
             "next": "重载客户端后核对 project_list 和 project_context。",
         }
+    if action == "update":
+        if not installed:
+            if receipt:
+                raise ValueError("incomplete_plugin_check_registration")
+            return {"status": "remote_only" if existing else "not_installed"}
+        if not enabled:
+            return {**summary, "status": "disabled"}
+        if automatic and receipt.get("client_cli") != shutil.which(host):
+            raise ValueError("client_changed")
+        checked_source(folder, host, receipt, mode)
+        if updates.version_tuple(VERSION) < updates.version_tuple(receipt["version"]):
+            raise ValueError("plugin_downgrade")
+        if receipt["version"] == VERSION:
+            if receipt["files"]["plugins/openalong/openalong.py"] != updates.sha256_hex(
+                installer_bytes()
+            ):
+                raise ValueError("same_version_different_bundle")
+            return {**summary, "status": "already_installed"}
     if not existing and sys.platform != "darwin":
         raise ValueError("macos_login_or_existing_mcp_required")
     if not shutil.which(host):
@@ -876,7 +1674,52 @@ def lifecycle(action, host, *, new_connection=False):
     if refresh:
         private_folder(base.parent, parent=True)
         private_folder(base)
-    with write_bundle(folder, host, mode, bridge) if refresh else nullcontext():
+        verify_binding(host, receipt, source=source, trust_root=trust_root)
+        with updates.update_lock(update_home(host) / "check.lock"):
+            live = trusted_candidate(
+                host, receipt, automatic=automatic, approve_changes=approve_changes
+            )
+
+    def precommit():
+        if automatic and not policy_auto(instance_home(host)):
+            raise ValueError("automatic_updates_disabled")
+        if not all(client_state(host, folder)) or existing_mcp(host) != existing:
+            raise ValueError("client_changed")
+        if (
+            read_config(folder / "receipt.json") != receipt
+            or hashes(folder) != receipt["files"]
+        ):
+            raise ValueError("unmanaged_or_edited_files_preserved")
+        checked_source(folder, host, receipt, mode)
+        if live:
+            with updates.update_lock(update_home(host) / "check.lock"):
+                if (
+                    updates.latest_release(
+                        WEB, URL, ROOT_PEM, instance_home(host) / "ledger.json"
+                    )
+                    != live
+                ):
+                    raise ValueError("release_changed_while_downloading")
+        if automatic and not policy_auto(instance_home(host)):
+            raise ValueError("automatic_updates_disabled")
+
+    with (
+        bridge_idle(host) if updating and mode == "bridge" else nullcontext(),
+        (
+            write_bundle(
+                folder,
+                host,
+                mode,
+                bridge,
+                live=live,
+                precommit=precommit if updating else None,
+            )
+            if refresh
+            else nullcontext()
+        ) as begin_activation,
+    ):
+        if updating:
+            begin_activation()
         if not registered:
             invoke(host, "marketplace", "add", str(folder))
         if not installed or updating:
@@ -886,13 +1729,32 @@ def lifecycle(action, host, *, new_connection=False):
                 PLUGIN,
             )
         registered, active, enabled = client_state(host, folder)
-        if not registered or not active:
+        if not registered or not active or (updating and not enabled):
             raise ValueError("plugin_activation_incomplete")
+    if refresh and live:
+        directory = instance_home(host)
+        if not receipt or receipt.get("publisher") != ROOT_PEM:
+            updates.atomic_json(directory / "policy.json", {"policy": "remind"})
+        updates.atomic_json(
+            directory / "last.json",
+            {
+                "result": "current",
+                "last_success": int(time.time()),
+                "notes": live["notes"],
+                "sequence": live["sequence"],
+                "package": VERSION,
+                "staged": False,
+            },
+        )
     return {
         "host": host,
         "connection": mode,
         "version": VERSION,
         "plugin_enabled": enabled,
+        "load_status": "pending_verification",
+        "update_policy": "auto"
+        if WEB and policy_auto(instance_home(host))
+        else "remind",
         "status": "updated"
         if updating
         else "already_installed"
@@ -937,6 +1799,9 @@ def main():
         "action",
         choices=(
             "detect",
+            "settings",
+            "check",
+            "background",
             "install",
             "doctor",
             "login",
@@ -949,6 +1814,15 @@ def main():
         ),
     )
     parser.add_argument("--host", choices=EXPORT)
+    parser.add_argument("--policy", choices=("auto", "remind"))
+    parser.add_argument("--trust-root")
+    parser.add_argument("--source")
+    parser.add_argument("--approve-changes", action="store_true")
+    parser.add_argument("--automatic", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--event", choices=("start", "bridge", "idle"), help=argparse.SUPPRESS
+    )
+    parser.add_argument("--hint", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument(
         "--new-connection",
         action="store_true",
@@ -959,13 +1833,34 @@ def main():
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--before", metavar="COMMIT")
     a = parser.parse_args()
+    if a.automatic and a.action != "update":
+        parser.error("--automatic requires update")
     if a.new_connection and a.action != "login":
         parser.error("--new-connection is only available for login")
     try:
         if a.action == "hook":
             if a.host not in NATIVE:
                 raise ValueError("invalid_hook_host")
-            result = hook(a.host, json.load(sys.stdin))
+            data = json.load(sys.stdin)
+            try:
+                notice = observe_hook(a.host, data)
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                AttributeError,
+                KeyError,
+                subprocess.SubprocessError,
+            ):
+                notice = None
+            result = hook(a.host, data)
+            if notice:
+                result.setdefault("systemMessage", notice)
+        elif a.action == "background":
+            if a.host not in NATIVE or not a.event:
+                raise ValueError("invalid_update_target")
+            run_background(a.host, a.event, a.hint)
+            return 0
         elif a.action == "detect":
             result = detect()
         elif a.action == "discover":
@@ -992,12 +1887,24 @@ def main():
             host = a.host or detect()["host"]
             if host not in NATIVE:
                 raise ValueError("select_local_codex_or_claude_or_export")
-            result = lifecycle(a.action, host, new_connection=a.new_connection)
+            result = lifecycle(
+                a.action,
+                host,
+                new_connection=a.new_connection,
+                policy=a.policy,
+                source=a.source,
+                trust_root=a.trust_root,
+                approve_changes=a.approve_changes,
+                automatic=a.automatic,
+            )
     except (
         ValueError,
         OSError,
         subprocess.SubprocessError,
         sqlite3.Error,
+        http.client.HTTPException,
+        SyntaxError,
+        zipfile.BadZipFile,
         KeyError,
         TypeError,
         AttributeError,
@@ -1020,7 +1927,12 @@ def main():
             )
             else type(exc).__name__
         )
-        print(compact({"status": "incomplete", "reason": error, "action": a.action}))
+        result = {"status": "incomplete", "reason": error, "action": a.action}
+        if error == "update_busy_bridge":
+            result["next"] = bridge_step(host)
+        elif error == "check_native_plugin_before_recovery":
+            result["next"] = recovery_step(host)
+        print(compact(result))
         return 1
     print(compact(result))
     return 0

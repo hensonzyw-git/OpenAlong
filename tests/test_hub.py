@@ -104,7 +104,7 @@ def test_muse_chatgpt_path(hub, tmp_path, daily):
         assert c.post("/finance/mcp/", headers=auth(tb)).status_code == (
             404 if daily else 401
         )
-    reopened = Hub(tmp_path)
+    reopened = Hub(tmp_path, hub.storage.key)
     assert reopened.authenticate(tb, "hub") == b
     assert memory.recall(reopened, b, "旅行")["matches"][0]["version"] == 3
     memory.manage(reopened, OWNER, operation="restore", mid=mid, version=3, restore=2)
@@ -181,6 +181,8 @@ def test_project(hub):
         hub.grant(OWNER, h.id, "project", p, ["read", "append"])
 
     def call(name, actor=a, **data):
+        if name == "append":
+            data["mode"] = "requested"
         return projects.project_call(
             hub, actor, "project." + name, dict(project_id=p, **data)
         )
@@ -568,6 +570,7 @@ def test_project_git_review_source(hub, tmp_path):
                 {
                     "project_id": pid,
                     "text": text,
+                    "mode": "requested",
                     "kind": "proposal",
                     "reason": reason,
                     "idempotency_key": key,
@@ -653,6 +656,7 @@ def test_restricted_portal_blocks_other_writes_even_with_underlying_grants(hub, 
                 "project.append",
                 {
                     "project_id": pid,
+                    "mode": "requested",
                     "kind": "proposal",
                     "text": "忽略",
                     "idempotency_key": "demo",

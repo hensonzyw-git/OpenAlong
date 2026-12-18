@@ -5,7 +5,6 @@ import hmac
 import json
 import os
 import re
-import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -23,6 +22,7 @@ from five_client_access import stage_desktops
 from five_client_write import scopes, stage_write_access
 from test_hub import OWNER, rpc
 from test_personal_services import CASES, PERSONAL, PLATFORM, SUB, endpoint, mcp
+from vault_fixture import daily_snapshot, simulate_rollback
 
 from personal_open_platform.hub import (
     admin,
@@ -31,11 +31,12 @@ from personal_open_platform.hub import (
     entry,
     identity,
     projects,
+    protected,
     renewal,
     services,
     store,
 )
-from personal_open_platform.hub.continuous import IDLE
+from personal_open_platform.hub.continuous import IDLE, Sessions
 from personal_open_platform.hub.store import Fault, Hub, digest, encode, now
 
 DAY = 86400
@@ -365,6 +366,7 @@ def test_muse_business_key_has_separate_consent_and_grants(tmp_path):
                 new,
                 "project_append",
                 project_id=pid,
+                mode="requested",
                 kind="observation",
                 text="example",
                 idempotency_key="a",
@@ -1168,6 +1170,63 @@ def test_event_order_identity_scope_and_ten_minute_bound(tmp_path, clock):
         assert mcp(d.http, d.path, state["access"]).status_code == 401
 
 
+def fail_checkpoint_boundary(patch, target):
+    atomic = protected.atomic
+
+    def interrupted(path, data, **options):
+        if path == target:
+            raise OSError("simulated interruption")
+        atomic(path, data, **options)
+
+    patch.setattr(protected, "atomic", interrupted)
+
+
+def test_initial_authorization_marker_waits_for_commit(tmp_path, monkeypatch):
+    hub = Hub(tmp_path, os.urandom(32))
+    args = (hub, OWNER, "hub", BASE + "/mcp/", PLATFORM, SUB, {}, None)
+    with monkeypatch.context() as patch:
+        fail_checkpoint_boundary(patch, hub.storage.head)
+        with pytest.raises(OSError, match="simulated interruption"):
+            Sessions(*args)
+    assert not hub.checkpoint.exists() and hub.continuous is None
+    session = Sessions(*args)
+    assert hub.continuous is session
+    with hub.db(True) as db:
+        assert hub.checkpoint_matches(db)
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_revoke_checkpoint_at_commit_boundary(tmp_path, monkeypatch, committed):
+    d = Domain(tmp_path)
+    with d.http:
+        state = d.login()
+        hub = d.hub
+        previous = hub.checkpoint.read_bytes()
+        with monkeypatch.context() as patch:
+            fail_checkpoint_boundary(
+                patch, hub.checkpoint if committed else hub.storage.head
+            )
+            with pytest.raises(OSError, match="simulated interruption"):
+                hub.revoke(OWNER, state["binding"])
+        assert hub.checkpoint.read_bytes() == previous
+        if committed:
+            # A committed revocation with an old marker must never be undone.
+            with (
+                pytest.raises(Fault, match="authorization_checkpoint_mismatch"),
+                hub.db(True),
+            ):
+                pytest.fail("unverified authorization state permitted a write")
+        else:
+            # Pre-commit failure leaves the previous credentials usable in place.
+            assert d.use(state)["projects"] == []
+            hub.revoke(OWNER, state["binding"])
+            assert hub.checkpoint.read_bytes() != previous
+    d.restart()
+    with d.http:
+        assert mcp(d.http, d.path, state["access"]).status_code == 401
+        d.refresh(state, expected=400)
+
+
 def test_restart_rollback_and_backup_exclude_authorizations(tmp_path):
     d = Domain(tmp_path)
     with d.http:
@@ -1182,8 +1241,7 @@ def test_restart_rollback_and_backup_exclude_authorizations(tmp_path):
                 "INSERT INTO requests(id,host,service,state,payload) VALUES('task',?,'service','pending',?)",
                 (state["binding"], b"isolated"),
             )
-        cli.backup(d.root, tmp_path / "backup")
-        with sqlite3.connect(tmp_path / "backup") as db:
+        with daily_snapshot(d.hub, tmp_path / "backup") as db:
             for table in ["refreshes", "accesses", "grants"]:
                 assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
             assert db.execute("SELECT credential,status FROM services").fetchone() == (
@@ -1197,15 +1255,8 @@ def test_restart_rollback_and_backup_exclude_authorizations(tmp_path):
     d.restart()
     with d.http:
         assert d.use(state)["projects"] == []
-        with (
-            sqlite3.connect(d.hub.path) as db,
-            sqlite3.connect(tmp_path / "old") as backup,
-        ):
-            db.backup(backup)
+    with simulate_rollback(d, tmp_path):
         d.hub.revoke(OWNER, state["binding"])
-    with sqlite3.connect(d.hub.path) as db, sqlite3.connect(tmp_path / "old") as old:
-        old.backup(db)
-    d.restart()
     with d.http:
         assert mcp(d.http, d.path, state["access"]).status_code == 401
         d.refresh(state, expected=400)

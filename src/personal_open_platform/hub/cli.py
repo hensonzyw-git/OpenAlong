@@ -7,8 +7,6 @@ import getpass
 import json
 import os
 import re
-import sqlite3
-from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -33,31 +31,10 @@ def endpoint_config(path):
     return endpoints
 
 
-def backup(root, destination):
-    path = root / "hub.sqlite3"
-    if not path.is_file():
-        raise ValueError("No hub database")
-    fd = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    os.close(fd)
-    with (
-        closing(sqlite3.connect(path)) as db,
-        closing(sqlite3.connect(destination)) as out,
-    ):
-        if db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('domain','model_scopes','import_batches')"
-        ).fetchone():
-            from .continuous import invalidate_snapshot
+def backup(root, destination, key=None, *, recovery=None):
+    from .maintenance import backup as encrypted_backup
 
-            with closing(sqlite3.connect(":memory:")) as snapshot:
-                db.backup(snapshot)
-                with snapshot:
-                    invalidate_snapshot(snapshot)
-                snapshot.execute("VACUUM")
-                snapshot.backup(out)
-        else:
-            db.backup(out)
-        if out.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-            raise ValueError("Invalid backup")
+    return encrypted_backup(root, destination, key, recovery=recovery)
 
 
 async def serve(apps):
@@ -132,8 +109,43 @@ def configure_organizer(hub, owner, *, complete, service):
         hub.organizer = Organizer(hub, owner, account, DeepSeek(raw))
 
 
-def main(argv=None):
+def main(argv=None, *, personal=False):
+    from . import diagnostics, maintenance
+
+    diagnostics.safe_logging()
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--maintenance",
+        choices=(
+            "initialize",
+            "migrate",
+            "resume",
+            "rotate",
+            "restore",
+            "cleanup",
+            "inspect",
+        ),
+    )
+    parser.add_argument(
+        "--point",
+        type=Path,
+        help="Backup source, rollback destination or retention directory",
+    )
+    parser.add_argument(
+        "--recovery-directory",
+        type=Path,
+        default=os.environ.get("POP_RECOVERY_DIRECTORY"),
+    )
+    parser.add_argument(
+        "--wiki-references-verified",
+        action="store_true",
+        help="Legacy handles with detached reference identifiers have been checked outside the database",
+    )
+    parser.add_argument(
+        "--copies-verified",
+        action="store_true",
+        help="Operator has verified scope and disposition of managed plaintext copies",
+    )
     parser.add_argument("--root", type=Path)
     parser.add_argument("--owner", default="local")
     parser.add_argument("--port", type=int, default=8020)
@@ -178,7 +190,23 @@ def main(argv=None):
         help="Isolated continuous OAuth profile, requires --complete and its own root",
     )
     parser.add_argument("--backup", type=Path)
+    parser.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="Verify a restore candidate without activating it",
+    )
     args = parser.parse_args(argv)
+    if args.verify_only and args.maintenance != "restore":
+        parser.error("--verify-only requires --maintenance restore")
+    if personal and (
+        args.complete
+        or args.continuous_config
+        or args.personal_service
+        or args.public_origin
+        or args.maintenance
+        or args.backup
+    ):
+        parser.error("The local launcher only supports the personal loopback profile")
     service = args.personal_service
     continuous = None
     if args.continuous_config:
@@ -198,8 +226,18 @@ def main(argv=None):
     if service and not args.root:
         parser.error("Specify a separate --root for each personal service")
     args.root = args.root / service if service else args.root or Path(".local/hub")
-    if args.backup:
-        backup(args.root, args.backup)
+    if args.backup or args.maintenance:
+        if args.maintenance and args.backup:
+            parser.error("Choose one maintenance operation")
+        try:
+            maintenance.run(args)
+        except Exception:  # noqa: BLE001 - Never expose a raw exception at the CLI boundary.
+            from .operations import alert
+
+            alert("storage_integrity_failed")
+            parser.error(
+                "Maintenance failed. Verify authorization, keys, storage and recovery state."
+            )
         return
     web = (continuous or {}).get("web")
     if args.legacy_admin != "full" and (service or not web):
@@ -251,9 +289,21 @@ def main(argv=None):
         if len(login) < 16:
             parser.error("Login must be at least 16 characters")
     key = os.environ.pop("POP_SERVICE_KEY" if service else "POP_HUB_KEY", None)
-    if (service or args.complete) and not key:
+    if (service or args.complete or "POP_CONTENT_KEY" in os.environ) and not key:
         parser.error("Provide a separate encryption key for this instance")
-    hub = Hub(args.root, base64.b64decode(key, validate=True) if key else None)
+    content_key = (
+        maintenance.env_key("POP_CONTENT_KEY")
+        if "POP_CONTENT_KEY" in os.environ
+        else None
+    )
+    hub = Hub(
+        args.root,
+        base64.b64decode(key, validate=True) if key else None,
+        managed=not service and not personal,
+        recovery=args.recovery_directory,
+        content_key=content_key,
+        create=bool(service),
+    )
     hub.memory_frozen = args.legacy_admin == "freeze"
     if hub.memory_frozen:
         # Existing reservations remain in place until explicitly reconciled.

@@ -16,9 +16,10 @@ from fastapi.testclient import TestClient
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from test_hub import BASE, FULL, OWNER, new, rpc
+from vault_fixture import restored_copy
 
 from personal_open_platform.hub import install, memory, projects, services
-from personal_open_platform.hub.cli import backup, endpoint_config
+from personal_open_platform.hub.cli import endpoint_config
 from personal_open_platform.hub.entry import create_entry
 from personal_open_platform.hub.store import Fault, Hub
 
@@ -139,6 +140,7 @@ def test_journey(tmp_path, room):
             "project.append",
             {
                 "project_id": pid,
+                "mode": "requested",
                 "kind": "proposal",
                 "text": "Solaris",
                 "reason": "适合讨论",
@@ -186,9 +188,7 @@ def test_journey(tmp_path, room):
         )
         hub.revoke(OWNER, a.id)
     dest = tmp_path / "restored"
-    dest.mkdir()
-    backup(root, dest / "hub.sqlite3")
-    restored = Hub(dest, cipher)
+    restored = restored_copy(hub, dest)
     with pytest.raises(Fault):
         restored.authenticate(ta, "hub")
     with TestClient(create_entry(restored, endpoints), base_url=BASE) as c:

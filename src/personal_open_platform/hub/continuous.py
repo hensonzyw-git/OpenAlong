@@ -210,7 +210,7 @@ class Sessions:
         )
         self.muse_business = muse_business
         self.identity = encode([owner, audience, resource, issuer, subject])
-        with hub.db(True) as db:
+        with hub.db(True, initialize_continuous=True) as db:
             require(
                 not db.execute(
                     "SELECT 1 FROM hosts WHERE digest IS NOT NULL OR issuer IS NOT NULL"
@@ -248,8 +248,7 @@ class Sessions:
             for row in db.execute(JOIN + "WHERE revoked IS NULL").fetchall():
                 if not self.registered(row):
                     revoke_host(db, row["owner"], row["id"])
-            hub.continuous = self
-            hub.save_checkpoint(db)
+        hub.continuous = self
         if multi:
             from .accounts import setup
 

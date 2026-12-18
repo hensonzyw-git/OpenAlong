@@ -46,6 +46,7 @@ def append(c, pid, idem, **data):
     return c(
         "project_append",
         {
+            "mode": "requested",
             "kind": "observation",
             "text": "已核对",
             "project_id": pid,

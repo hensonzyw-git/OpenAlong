@@ -130,7 +130,12 @@ def validate_source(db, owner, pid, args, idem, proactive):
     repo = args.get("repository_id")
     commit = args.get("commit")
     at = args.get("occurred_at")
-    mode = args.get("mode", "requested")
+    mode = args.get("mode")
+    require(
+        mode in ("requested", "automatic", "backfill"),
+        "missing_project_append_mode",
+        400,
+    )
     hook = "event_id" in args or idem.startswith("hook:")
     if hook or mode == "automatic":
         require(proactive, "proactive_disabled", 403)

@@ -220,8 +220,9 @@ def platform_hub(project, monkeypatch, capsys, caplog):
     with hub.db() as db:
         for table in ("model_scopes", "model_accounts", "model_tasks"):
             assert not db.execute(f"SELECT 1 FROM {table}").fetchone()
-    for file in hub.path.parent.iterdir():
-        assert key not in file.read_bytes()
+    for file in hub.path.parent.rglob("*"):
+        if file.is_file():
+            assert key not in file.read_bytes()
 
 
 def systemd_credential(project, key, monkeypatch):

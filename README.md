@@ -10,10 +10,40 @@
 
 在 macOS 或 Linux 上安装 Git 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。仓库指定了 Python 3.12，uv 可在首次启动时下载解释器和锁定的依赖。个人模式不需要域名、云端账号、额外数据库或模型 API Key。
 
+以下命令仅用于**全新实例**。已有数据请先按[旧版迁移说明](docs/server.md#从旧版迁移)操作，保留原密钥。
+
 ```sh
 git clone https://github.com/hensonzyw-git/OpenAlong.git
 cd OpenAlong
-uv run --locked --no-dev openalong
+uv sync --locked --no-dev
+umask 077
+mkdir -p "$HOME/.config/openalong" "$HOME/.local/share/openalong" \
+  "$HOME/.local/state/openalong-recovery"
+.venv/bin/python - <<'PY'
+import base64
+import secrets
+from pathlib import Path
+
+with (Path.home() / ".config/openalong/hub.key").open("xb") as stream:
+    stream.write(base64.b64encode(secrets.token_bytes(32)))
+PY
+```
+
+先按[运维授权说明](docs/openalong-operations-v0.3.md)为 `~/.local/share/openalong` 配置独立审计服务，给维护执行身份授予 `initialize` 权限。请在维护环境中执行初始化。普通启动无需持有维护权限。
+
+```sh
+openalong_local() {
+  .venv/bin/openalong --home "$HOME/.local/share/openalong" \
+    --key-file "$HOME/.config/openalong/hub.key" \
+    --recovery-directory "$HOME/.local/state/openalong-recovery" "$@"
+}
+openalong_local --maintenance initialize
+```
+
+初始化成功后，在仓库目录使用上面的 `openalong_local` 函数启动。新终端只需重新定义这个函数，保留原有密钥和目录。
+
+```sh
+openalong_local
 ```
 
 按提示设置至少 16 个字符的本次管理口令，然后打开 [本地控制台](http://127.0.0.1:8021/)。**请使用 `127.0.0.1` 并保留端口**，服务会核对 Host 和 Origin。按 Ctrl+C 停止。下次启动会重新设置本次口令，数据和未过期的客户端授权会保留。
@@ -22,7 +52,11 @@ uv run --locked --no-dev openalong
 | --- | --- |
 | 浏览器管理 | `http://127.0.0.1:8021/` |
 | Agent 的 Streamable HTTP MCP | `http://127.0.0.1:8020/mcp/` |
-| 数据与密钥 | `~/.local/share/openalong/`，可通过 `--home` 更改 |
+| 数据目录 | `~/.local/share/openalong/`，用 `--home` 指定 |
+| 外置密钥 | `~/.config/openalong/hub.key`，用 `--key-file` 指定 |
+| 最新恢复状态 | `~/.local/state/openalong-recovery/`，用 `--recovery-directory` 指定 |
+
+数据和恢复目录由本人持有，权限为 `0700`。密钥文件保存 Base64 编码的 32 字节随机密钥，权限为 `0600`，另行安全保管。示例中的两个目录位于同一台机器，无法防止整机丢失或同时回滚。请为重要数据使用[独立恢复存储和加密备份](docs/server.md#备份和恢复个人实例)。
 
 在自己的服务器上也可运行同一条启动命令。请使用 [SSH 端口转发](docs/server.md) 从本机访问，避免公开这两个 HTTP 端口。云端运行的 Agent 无法直接访问你电脑的回环地址。
 
@@ -65,7 +99,7 @@ bearer_token_env_var = "OPENALONG_CODEX_TOKEN"
 
 在「项目历史」创建项目，回到「连接与授权」分别给两个连接授予「读取」和需要的「追加」权限。第一个 Agent 用 `project.list` 取得项目 ID，调用 `project.append` 记录进展。另一个 Agent 用 `project.context` 读取同一项目，正式决定和近期记录分开展示。可参考[双客户端测试](tests/test_self_host.py)。
 
-「服务市场」可添加自己配置的服务。第三方授权由服务提供方管理，控制台还需为每个 Agent 分配允许的操作。仓库附带一个[只读选书服务](examples/README.md)，可在本地演练授权和查询。知识库、衣橱和账本接口需要另行提供兼容的服务端。
+「服务市场」可添加自己配置的服务。第三方授权由服务提供方管理，控制台还需为每个 Agent 分配允许的操作。仓库附带一个[只读选书服务](examples/README.md)，可在本地演练授权和查询。
 
 ## 选择部署方式
 
@@ -76,7 +110,7 @@ bearer_token_env_var = "OPENALONG_CODEX_TOKEN"
 | 邀请注册、多用户 Web Console、OAuth | [高级部署](docs/multi-user.md)，需 HTTPS、Logto 和 PostgreSQL |
 | 从多用户网站安装插件与项目 Hooks | [安装与迁入](docs/openalong-agent-install.md)，按实例生成下载包 |
 
-个人模式默认只监听回环地址，不启用外部模型分析。记忆正文和项目历史在 SQLite 内保存，**数据库没有整库加密**。`hub.key` 用于保护服务凭据等特定字段。请限制数据目录权限，使用受保护的磁盘和备份。授予 Agent 读取权限后，客户端可能将读取结果发送到它使用的模型服务。
+个人模式默认只监听回环地址，不启用外部模型分析。记忆和项目历史由服务器按账号加密保存，运行时在内存中解密查询。`hub.sqlite3` 是加密容器，备份与恢复请使用[维护命令](docs/server.md#备份和恢复个人实例)。请保护运行主机、外置密钥和下载的明文导出。授予 Agent 读取权限后，客户端可能将读取结果发送到它使用的模型服务。
 
 ## 开发与验证
 

@@ -6,10 +6,42 @@ OpenAlong is a self-hosted MCP server for sharing selected memories, project rec
 
 Install Git and [uv](https://docs.astral.sh/uv/getting-started/installation/). The repository selects Python 3.12. The first run may download Python and the locked dependencies.
 
+Use the commands below for a **new instance only**. For an existing installation, keep the original key and follow the [migration instructions](server.md#从旧版迁移) before starting this version.
+
 ```sh
 git clone https://github.com/hensonzyw-git/OpenAlong.git
 cd OpenAlong
-uv run --locked --no-dev openalong
+uv sync --locked --no-dev
+umask 077
+mkdir -p "$HOME/.config/openalong" "$HOME/.local/share/openalong" \
+  "$HOME/.local/state/openalong-recovery"
+.venv/bin/python - <<'PY'
+import base64
+import secrets
+from pathlib import Path
+
+with (Path.home() / ".config/openalong/hub.key").open("xb") as stream:
+    stream.write(base64.b64encode(secrets.token_bytes(32)))
+PY
+```
+
+Keep the two directories private (`0700`). Store the Base64-encoded 32-byte key in a separate `0600` file and keep a secure copy elsewhere. The example uses two directories on one machine. Use an independent recovery volume to survive loss or rollback of the host.
+
+Follow the [operations guide](openalong-operations-v0.3.md) to set up the separate audit service and authorize `initialize` for the data directory. Run initialization once from the authorized maintenance environment.
+
+```sh
+openalong_local() {
+  .venv/bin/openalong --home "$HOME/.local/share/openalong" \
+    --key-file "$HOME/.config/openalong/hub.key" \
+    --recovery-directory "$HOME/.local/state/openalong-recovery" "$@"
+}
+openalong_local --maintenance initialize
+```
+
+For normal startup, define the same function in your shell from the repository root and run it without maintenance arguments or privileges.
+
+```sh
+openalong_local
 ```
 
 Choose a console password of at least 16 characters when prompted. Open [the owner console](http://127.0.0.1:8021/) and sign in. The password lasts for the current process. Restarting preserves data and unexpired client grants. No external identity service or model API key is needed.
@@ -36,14 +68,18 @@ Create a project under **项目历史** (Project history). Grant individual clie
 
 ## Data and operations
 
-The data directory defaults to `~/.local/share/openalong/`. Pass `--home` to choose another private directory. SQLite contains plaintext memory and project content. The instance key protects selected fields, including provider credentials. Protect the entire directory and keep a separate secure copy of `hub.key`. Authorized clients may forward results to their model providers.
+OpenAlong stores authenticated encrypted snapshots and decrypts records in server memory. Authorized clients may forward results to their model providers. Protect the running server and any plaintext exports. The file `hub.sqlite3` is an encrypted container. Use the maintenance commands for backups and recovery.
+
+Obtain separate `backup` and `cleanup` permissions for the intended paths. With the function above, create a new encrypted backup in a private directory. Schedule cleanup independently, including on days when backup fails.
 
 ```sh
 umask 077
 mkdir -p "$HOME/openalong-backups"
-.venv/bin/openalong --backup "$HOME/openalong-backups/$(date +%Y%m%d-%H%M%S).sqlite3"
+snapshot="$HOME/openalong-backups/hub-$(date +%Y%m%d-%H%M%S).oa"
+openalong_local --backup "$snapshot"
+openalong_local --maintenance cleanup --point "$HOME/openalong-backups"
 ```
 
-Restore to a new private directory with the database named `hub.sqlite3` and its original `hub.key`. Review grants before reconnecting clients. Personal snapshots can restore tokens that were revoked after the snapshot.
+Cleanup retains at most seven daily backups. Recovery points expire seven days after creation. To restore, stop the original writer and authorize `restore` for a **new** private data directory and the chosen backup. Run `openalong` with that new `--home`, the original `--key-file`, the current independent `--recovery-directory` and `--maintenance restore --point "$snapshot"`. If you have rotated the content key, provide the current `--content-key-file` and the appropriate `--backup-key-file`. To inspect the restore without taking over, add `--verify-only` and check the reported generation and number of unverified groups. A restore without that flag transfers write access to the new instance. Check recent changes and revoked grants before reconnecting clients. An old backup alone cannot prove the latest state.
 
 See the Chinese guides for [systemd and recovery](server.md) or [invitation-based multi-user hosting with HTTPS, PostgreSQL and Logto](multi-user.md). The website's OAuth installer is specific to the multi-user deployment.

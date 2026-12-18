@@ -12,7 +12,11 @@ from pathlib import Path
 import pytest
 
 from personal_open_platform.hub import agent_setup as setup
-from personal_open_platform.hub.setup_site import release
+from personal_open_platform.hub.setup_site import all_assets
+
+
+def release(resource):
+    return all_assets("https://site.invalid", resource, "")
 
 
 @pytest.fixture(autouse=True)
@@ -261,7 +265,7 @@ def test_never_adopt_conflicting_or_edited_install(monkeypatch, private_home):
     with setup.write_bundle(root, "codex", "existing", root / setup.CONNECTOR):
         assert not (root / "plugins/openalong/.mcp.json").exists()
     old = (root / "receipt.json").read_bytes()
-    monkeypatch.setattr(setup, "VERSION", "0.2.0")
+    monkeypatch.setattr(setup, "VERSION", "0.3.1")
     with (
         pytest.raises(RuntimeError),
         setup.write_bundle(root, "codex", "existing", root / setup.CONNECTOR),
@@ -460,7 +464,7 @@ def test_resume_native_failure_and_preserve_mcp(private_home, monkeypatch):
     assert setup.lifecycle("login", "codex")["status"] == "existing_connection"
     assert setup.lifecycle("doctor", "codex")["status"] == "installed"
     assert commands == ["marketplace", "add", "add"]
-    monkeypatch.setattr(setup, "VERSION", "0.2.0")
+    monkeypatch.setattr(setup, "VERSION", "0.3.1")
     with pytest.raises(ValueError, match="review_changes"):
         setup.lifecycle("install", "codex")
     assert setup.lifecycle("update", "codex")["status"] == "updated"
@@ -655,14 +659,16 @@ def test_bridge_must_match_installer(private_home, monkeypatch):
     artifacts = release(setup.URL)
     script = private_home / "openalong.py"
     script.write_bytes(artifacts["openalong.py"])
+    wrong = release("https://another.invalid/mcp/")[setup.CONNECTOR]
     monkeypatch.setattr(setup, "__file__", str(script))
+    monkeypatch.setattr(setup, "__package__", "")
     monkeypatch.setattr(
         setup,
         "CONNECTOR_SHA256",
         hashlib.sha256(artifacts[setup.CONNECTOR]).hexdigest(),
     )
     source = private_home / setup.CONNECTOR
-    source.write_bytes(release("https://another.invalid/mcp/")[setup.CONNECTOR])
+    source.write_bytes(wrong)
     root = private_home / "destination"
     with (
         pytest.raises(ValueError, match="download_matching"),

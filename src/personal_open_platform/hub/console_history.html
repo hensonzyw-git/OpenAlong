@@ -11,6 +11,9 @@
 </form>
 {% else %}<small>暂无更早版本</small>{% endfor %}
 <form method="post" action="/actions" class="rule">{{post('mem_delete')}}{{field('mid',m.id)}}{{field('version',m.version)}}
-<label class="check"><input type="checkbox" name="confirm" value="yes" required>同时清除全部历史版本，已导出的副本不受影响</label>
+{{field("preview",m.impact.token)}}
+<p>将删除这条记忆、关联的 {{m.impact.history}} 个版本、{{m.impact.aliases}} 个别名、{{m.impact.pending}} 条候选和 {{m.impact.drafts}} 份迁入材料。相关确认及未发任务也将失效。</p>
+<small>在线内容立即清除。本实例的加密备份从生成起最多七天有效，过期后禁止恢复并由部署者负责清理，个人下载和外部服务收到的副本不受影响。</small>
+<label class="check"><input type="checkbox" name="confirm" value="yes" required>确认删除这条记忆和关联内容</label>
 <button class="danger">删除这条记忆</button></form>
 </details>

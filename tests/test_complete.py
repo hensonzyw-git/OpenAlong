@@ -124,6 +124,7 @@ def test_project_and_memory_scopes(tmp_path, sign):  # noqa: F811
             (
                 "project_append",
                 {
+                    "mode": "requested",
                     "kind": "proposal",
                     "project_id": pid,
                     "text": "idea",

@@ -1,17 +1,109 @@
 """Exercise the single-owner CLI and two independent clients over loopback."""
 
+import base64
+import json
 import os
 import re
 import secrets
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
+from pathlib import Path
 
 import httpx
 import pytest
 from test_hub import auth, rpc
+
+
+def command(root):
+    launcher = Path(sys.executable).with_name("openalong")
+    executable = (
+        [launcher]
+        if sys.flags.isolated and launcher.is_file()
+        else [sys.executable, "-m", "personal_open_platform.hub.self_host"]
+    )
+    return executable + [
+        "--home",
+        root,
+        "--key-file",
+        root.parent / "hub.key",
+        "--recovery-directory",
+        root.parent / "recovery",
+    ]
+
+
+def environment(root):
+    return {
+        "HOME": str(root),
+        "PATH": os.defpath,
+        "PYTHONPATH": ""
+        if sys.flags.isolated
+        else str(Path(__file__).resolve().parents[1] / "src"),
+        "TMPDIR": tempfile.gettempdir(),
+        "POP_ISSUER": "https://ignore.example.invalid",
+        "POP_HUB_KEY": "ignored",
+        "POP_CONTENT_KEY": "ignored",
+    }
+
+
+def provision(root):
+    root.mkdir(mode=0o700)
+    (root.parent / "recovery").mkdir(mode=0o700)
+    key = root.parent / "hub.key"
+    key.touch(mode=0o600, exist_ok=False)
+    key.write_bytes(base64.b64encode(secrets.token_bytes(32)))
+
+
+def run(root, *args, authorized=False):
+    env = environment(root)
+    if authorized:
+        for name in (
+            "OPENALONG_OPS_SOCKET",
+            "OPENALONG_OPS_PUBLIC",
+            "OPENALONG_OPS_CREDENTIAL",
+        ):
+            env[name] = os.environ[name]
+    return subprocess.run(
+        command(root) + list(args),
+        check=False,
+        env=env,
+        cwd=root,
+        timeout=15,
+        capture_output=True,
+        text=True,
+    )
+
+
+@contextmanager
+def maintenance(root):
+    from test_operations import authority
+
+    with (
+        tempfile.TemporaryDirectory() as assets,
+        pytest.MonkeyPatch.context() as patch,
+        authority(root, patch, assets=Path(assets)) as audit,
+    ):
+        audit.issue("maintenance")
+
+        def perform(action, *args, success=True):
+            flags = ["--backup"] if action == "backup" else ["--maintenance", action]
+            result = run(root, *flags, *args, authorized=True)
+            assert (result.returncode == 0) == success, result.stderr
+            event = audit.events[-1]
+            assert event["action"] == ("migrate" if action == "resume" else action)
+            assert event["status"] == ("ok" if success else "failed")
+            return result
+
+        yield perform
+
+
+def initialize(root):
+    provision(root)
+    with maintenance(root) as perform:
+        perform("initialize")
 
 
 @contextmanager
@@ -28,25 +120,17 @@ def running(root):
     login.write_text(password)
     with (
         subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "personal_open_platform.hub.self_host",
+            command(root)
+            + [
                 "--login-file",
                 str(login),
-                "--home",
-                str(root),
                 "--port",
                 str(port),
                 "--admin-port",
                 str(ui),
             ],
             cwd=root,
-            env={
-                "HOME": str(root),
-                "PATH": os.defpath,
-                "POP_ISSUER": "https://ignore.example.invalid",
-            },
+            env=environment(root),
         ) as process,
         httpx.Client(
             base_url=origin, headers={"Origin": origin}, trust_env=False
@@ -98,8 +182,10 @@ def connect(submit, name):
 
 
 def test_self_host(tmp_path):
+    root = tmp_path / "data"
+    initialize(root)
     memo = {"topic": "书会", "value": "按章节整理"}
-    with running(tmp_path) as (web, submit, mcp):
+    with running(root) as (web, submit, mcp):
         submit("project", tab="projects", title="书会", goal="选书", stage="筹备")
         page = web.get("/?tab=projects").text
         pid = re.search(r'name="project" value="([a-f0-9]+)"', page)[1]
@@ -127,6 +213,7 @@ def test_self_host(tmp_path):
             {
                 "project_id": pid,
                 "kind": "observation",
+                "mode": "requested",
                 "text": "候选书已整理",
                 "idempotency_key": "shortlist",
             },
@@ -140,7 +227,7 @@ def test_self_host(tmp_path):
     key = tmp_path / "hub.key"
     assert key.stat().st_mode & 0o077 == 0
     original = key.read_bytes()
-    with running(tmp_path) as (_, submit, mcp):
+    with running(root) as (_, submit, mcp):
         if original != key.read_bytes():
             pytest.fail("Restart changed the encryption key")
         submit("revoke", host=first)
@@ -155,17 +242,129 @@ def test_self_host(tmp_path):
         assert (entry["id"], entry["text"]) == (recorded["record_id"], "候选书已整理")
 
 
-def test_instance_key_protection(tmp_path):
-    from personal_open_platform.hub.self_host import instance_key
+def test_explicit_initialization_and_private_keys(tmp_path):
+    root = tmp_path / "data"
+    provision(root)
+    key = tmp_path / "hub.key"
+    original = key.read_bytes()
+    db = root / "hub.sqlite3"
+    login = root / "login"
+    login.touch(mode=0o600)
+    login.write_text(secrets.token_urlsafe(32))
+    args = ["--login-file", login]
+    assert "explicit_initialization_required" in run(root, *args).stderr
+    assert "operations_unavailable" in run(root, "--maintenance", "initialize").stderr
+    assert not db.exists()
+    with maintenance(root) as perform:
+        perform("initialize")
+        saved = db.read_bytes()
+        assert not saved.startswith(b"SQLite")
+        perform("initialize", success=False)
+        assert db.read_bytes() == saved
+        assert not (root / ".local-storage.key").exists()
+        key.chmod(0o644)
+        assert run(root, *args).returncode and key.read_bytes() == original
+        key.unlink()
+        assert run(root, *args).returncode and not key.exists()
+        key.touch(mode=0o600)
+        key.write_bytes(base64.b64encode(secrets.token_bytes(32)))
+        assert "protection_key_or_data_invalid" in run(root, *args).stderr
+        assert db.read_bytes() == saved
+        key.write_bytes(original)
+        point = tmp_path / "backup"
+        perform("backup", point)
+        assert (
+            original not in point.read_bytes()
+            and base64.b64decode(original) not in point.read_bytes()
+        )
+    recovery = tmp_path / "recovery"
+    recovery.rename(tmp_path / "missing")
+    recovery.mkdir(mode=0o700)
+    assert run(root, *args).returncode and db.read_bytes() == saved
 
-    root = tmp_path / "server"
-    instance_key(root)
-    key = root / "hub.key"
-    key.chmod(0o644)
-    with pytest.raises(ValueError, match="private"):
-        instance_key(root)
-    key.unlink()
-    (root / "hub.sqlite3").touch()
-    with pytest.raises(ValueError, match="Missing hub.key"):
-        instance_key(root)
-    assert not key.exists()
+
+def test_restore_after_revocation_requires_new_connection(tmp_path):
+    root = tmp_path / "data"
+    initialize(root)
+    with running(root) as (_, submit, mcp):
+        first, token = connect(submit, "First")
+        _, second = connect(submit, "Second")
+        submit(
+            "grant",
+            host=first,
+            kind="collection",
+            target="个人",
+            rights=["read", "update", "auto"],
+        )
+        record = rpc(mcp, token, "save_memory", {"topic": "计划", "value": "上周记录"})
+    point = tmp_path / "backup"
+    with maintenance(root) as perform:
+        perform("backup", point)
+    with running(root) as (_, submit, mcp):
+        rpc(
+            mcp,
+            token,
+            "save_memory",
+            {
+                "topic": "计划",
+                "value": "本周记录",
+                "memory_id": record["id"],
+                "version": 1,
+            },
+        )
+        submit("revoke", host=first)
+    recovered = tmp_path / "fresh"
+    recovered.mkdir(mode=0o700)
+    with maintenance(recovered) as perform:
+        preview = perform("restore", "--point", point, "--verify-only")
+        assert json.loads(preview.stdout)["activated"] is False
+        assert not (recovered / "hub.sqlite3").exists()
+        perform("restore", "--point", point)
+    with running(recovered) as (_, submit, mcp):
+        for revoked in (token, second):
+            assert mcp.post("/mcp/", headers=auth(revoked), json={}).status_code == 403
+        owner, current = connect(submit, "New")
+        submit("grant", host=owner, kind="collection", target="个人", rights=["read"])
+        (match,) = rpc(mcp, current, "recall_memory", {"query": "计划"})["matches"]
+        assert match["value"] == "本周记录" and match["id"] == record["id"]
+    assert run(root, "--login-file", root / "owner.secret").returncode
+
+
+def test_two_fresh_instances_do_not_share_tokens_or_keys(tmp_path):
+    one, two = tmp_path / "one/data", tmp_path / "two/data"
+    for root in one, two:
+        root.parent.mkdir(mode=0o700)
+        initialize(root)
+    assert (one.parent / "hub.key").read_bytes() != (
+        two.parent / "hub.key"
+    ).read_bytes()
+    with (
+        running(one) as (_, left_submit, left),
+        running(two) as (_, right_submit, right),
+    ):
+        assert left.base_url != right.base_url
+        for submit, local, other, value in (
+            (left_submit, left, right, "第一章"),
+            (right_submit, right, left, "第二章"),
+        ):
+            host, token = connect(submit, "Owner")
+            submit(
+                "grant",
+                host=host,
+                kind="collection",
+                target="个人",
+                rights=["read", "update", "auto"],
+            )
+            denied = other.post("/mcp/", headers=auth(token), json={})
+            assert denied.status_code == 401
+            assert (
+                rpc(local, token, "recall_memory", {"query": "计划"})["matches"] == []
+            )
+            assert (
+                rpc(local, token, "save_memory", {"topic": "计划", "value": value})[
+                    "status"
+                ]
+                == "saved"
+            )
+            (match,) = rpc(local, token, "recall_memory", {"query": "计划"})["matches"]
+            assert match["value"] == value

@@ -2,13 +2,17 @@
 
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 import pytest
 from fastapi.testclient import TestClient
 
 from personal_open_platform.hub import admin, memory, memory_review, relations, store
 from personal_open_platform.hub.entry import create_entry
+from personal_open_platform.hub.maintenance import migrate
+from personal_open_platform.hub.protected import ProtectionError
 from personal_open_platform.hub.store import Fault, Hub, now
+from personal_open_platform.hub.vault import VaultError
 
 OWNER = "example-owner"
 GROUP = "合成"
@@ -459,7 +463,7 @@ def test_merge_forms_and_backup_invalidation(env):
 def test_previous_database_is_not_rewritten_and_invalid_null_not_silently_absorbed(
     tmp_path,
 ):
-    with sqlite3.connect(tmp_path / "hub.sqlite3") as db:
+    with closing(sqlite3.connect(tmp_path / "hub.sqlite3")) as db, db:
         db.executescript(store.SCHEMA)
         original = (
             "legacy",
@@ -475,14 +479,27 @@ def test_previous_database_is_not_rewritten_and_invalid_null_not_silently_absorb
         )
         db.execute("INSERT INTO memories VALUES(?,?,?,?,?,?,?,?,?,?)", original)
         db.execute("INSERT INTO history VALUES('legacy',7,'保留原值','owner',123)")
-    hub = Hub(tmp_path)
+    key = bytes(range(32))
+    with pytest.raises(ProtectionError, match="legacy_migration_required"):
+        Hub(tmp_path, key)
+    migrate(
+        tmp_path,
+        key,
+        recovery=tmp_path / ".oa-recovery",
+        rollback=tmp_path / "rollback.oa",
+        confirmed=True,
+    )
+    hub = Hub(tmp_path, key)
     a, _ = connect(hub, "reader")
     assert query(hub, a, "旧主题")[0]["source"] == "import"
-    with hub.db(True) as db:
+    with (
+        pytest.raises(VaultError, match="vault_integrity_failed"),
+        hub.db(True) as db,
+    ):
         assert tuple(db.execute("SELECT * FROM memories").fetchone()) == original
         db.execute("UPDATE memories SET subject=NULL WHERE id='legacy'")
-    with pytest.raises(Fault, match="invalid_memory_state"):
-        Hub(tmp_path)
+    with Hub(tmp_path, key).db() as db:
+        assert tuple(db.execute("SELECT * FROM memories").fetchone()) == original
 
 
 def test_purge_retired_source_forgets_its_transferred_names_only(env):

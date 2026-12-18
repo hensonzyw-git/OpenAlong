@@ -1,11 +1,10 @@
 """Synthetic Console billing, one-off adoption and offline scheduler checks."""
 
-import sqlite3
-
 import pytest
 from test_continuous import Domain
 from test_organizer_invalidation import _choose, _drafts
 from test_semantic_flow import FIRST, LAST, OWNER, Flow
+from vault_fixture import simulate_rollback
 
 from personal_open_platform.hub import (
     accounts,
@@ -319,16 +318,10 @@ def test_old_snapshot_cannot_restart_a_stopped_rule_plan(tmp_path):
     weekly.change(d.hub, owner, "", ["个人"], 1)
     started = d.hub.checkpoint.read_text()
     assert initial != started
-    with d.hub.db() as db, sqlite3.connect(tmp_path / "snapshot") as saved:
-        rev = weekly.generation(db, owner)
-        db.backup(saved)
-    weekly.change(d.hub, owner, rev, [], 2)
-    assert d.hub.checkpoint.read_text() != started
-    with (
-        sqlite3.connect(d.hub.path) as db,
-        sqlite3.connect(tmp_path / "snapshot") as saved,
-    ):
-        saved.backup(db)
-    d.restart()
+    with simulate_rollback(d, tmp_path):
+        with d.hub.db() as db:
+            rev = weekly.generation(db, owner)
+        weekly.change(d.hub, owner, rev, [], 2)
+        assert d.hub.checkpoint.read_text() != started
     with d.hub.db() as db:
         assert not weekly.generation(db, owner)

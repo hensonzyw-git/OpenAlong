@@ -62,8 +62,9 @@ def snapshot(hub, owner, endpoints, tab, *, include_memory=True):
                 )
                 if memory.effective(db, m)
             ]
-            if tab == "memory":
+            if tab in ("memory", "transfer"):
                 for m in memories:
+                    m["impact"] = memory.impact(db, hub, m)
                     m["details"] = memory.details(db, m["id"])
             history = rows(
                 "SELECT h.* FROM history h JOIN memories m ON m.id=h.memory WHERE m.owner=? ORDER BY h.version DESC"
@@ -506,19 +507,32 @@ def create_admin(
                     value=f.get("value"),
                     restore=int(f.get("restore", "0")),
                     confirmed=f.get("confirm") == "yes",
+                    preview=f.get("preview", "") if op == "delete" else None,
                 )
             elif op == "filter" and tab in ("memory", "transfer"):
                 return render(tab, query=f.get("query", "").strip())
             elif op == "export":
-                return download(
-                    memory.export_memories(
-                        hub,
-                        owner,
-                        f.getlist("mid"),
-                        format=f.get("format", "pop.memory/1"),
-                    ),
-                    "memories",
-                )
+                selected = f.getlist("mid")
+                require(0 < len(selected) <= 500, "invalid_selection", 400)
+                with hub.db() as db:
+                    ids = [item.partition(".")[0] for item in selected]
+                    for mid in ids:
+                        current = memory.owned(db, owner, mid)
+                        require(
+                            memory.impact(db, hub, current)["token"] in selected,
+                            "version_conflict",
+                            409,
+                        )
+                    result = memory.export_rows(
+                        db, owner, ids, f.get("format", "pop.memory/1")
+                    )
+                    require(
+                        len(json.dumps(result, ensure_ascii=False).encode())
+                        <= 1_000_000,
+                        "file_too_large",
+                        400,
+                    )
+                return download(result, "memories")
             elif op and (op in ("preview", "import") or op.startswith("tr_")):
                 from . import transfer
 

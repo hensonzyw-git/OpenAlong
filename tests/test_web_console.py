@@ -374,9 +374,13 @@ def test_agent_workflow(domain):
     payload = {
         "project_id": pid,
         "idempotency_key": "first",
+        "mode": "requested",
         "kind": "observation",
         "text": "合成记录",
     }
+    legacy = {k: v for k, v in payload.items() if k != "mode"}
+    assert "error" in rpc(d.http, key, "project_append", legacy)
+    assert rpc(d.http, key, "project_list", {})["projects"][0]["id"] == pid
     assert rpc(d.http, key, "project_append", payload)["status"] == "recorded"
     assert "合成记录" in user.http.get("/console/projects").text
     assert "合成记录" not in other.http.get("/console/projects").text
@@ -1212,3 +1216,42 @@ def test_idle_recovery_retains_only_authorized_service_tools(domain):
         for item in rpc(d.http, token, "search_services", {})["operations"]
     ] == ["books"]
     assert book(d, token, operation(d, token))["result"]["status"] == "ok"
+
+
+@pytest.mark.parametrize("failure", ["sqlite", "tag", "archive"])
+def test_signed_in_console_storage_error_preserves_diagnostics(
+    domain, monkeypatch, failure
+):
+    import sqlite3
+
+    from cryptography.exceptions import InvalidTag
+
+    from personal_open_platform.hub import diagnostics, operations
+    from personal_open_platform.hub.protected import ProtectionError
+
+    errors = {
+        "sqlite": sqlite3.DatabaseError,
+        "tag": InvalidTag,
+        "archive": ProtectionError,
+    }
+    calls = []
+
+    def unavailable(*args, **kwargs):
+        calls.append(True)
+        raise errors[failure]("synthetic-private-error")
+
+    hub = domain.hub
+    with monkeypatch.context() as patch:
+        patch.setattr(hub, "db", unavailable)
+        response = domain.admin.http.get("/console/memory")
+    assert response.status_code == 503 and len(calls) == 1
+    ref = response.headers["X-Request-Id"]
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {"request_id": ref, "error": "integrity_failed"}
+    (row,) = diagnostics.query_projection(
+        diagnostics.path_for(hub),
+        {"request_id": ref},
+        identity=operations.instance(hub.path.parent),
+    )
+    assert row["stage"] == "storage" and row["error"] == "integrity_failed"
+    assert "synthetic-private-error" not in str(row)

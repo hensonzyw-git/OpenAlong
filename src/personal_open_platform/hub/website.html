@@ -65,7 +65,7 @@
 </form>{% endmacro %}
 {% if error %}
 <body class="public"><main class="login">{{brand()}}
-<h1>{{ '操作未完成' if zh else 'Sign in required' }}</h1><p>{{error}}</p><p><code>{{code}}</code></p><a class="button" href="/">{{ '返回首页' if zh else 'Back to home' }}</a>
+<h1>{{ '操作未完成' if zh else 'Sign in required' }}</h1><p>{{error}}</p><p><code>{{code}}</code></p>{% if request_id %}<p>请求号 <code>{{request_id}}</code></p>{% endif %}<a class="button" href="/">{{ '返回首页' if zh else 'Back to home' }}</a>
 </main></body>
 {% elif is_home %}
 <body>
@@ -131,6 +131,21 @@
 <h3>选择本次请求的只读权限</h3><div class="wrap">{% for k in oauth.choices %}{{check("scope",k,k ~ (" · 原有" if k in before else " · 新增"))}}{% else %}<p>未列出候选范围，将在服务方核对默认授权。</p>{% endfor %}</div>
 <label class="check"><input type="checkbox" name="agree" value="1" required>只申请必要的查询权限。若服务方权限过大，我会取消。</label>
 <button>前往服务方授权 ↗</button> <a href="/console/services">取消</a></form></article>
+{% elif tab=='protection' %}
+<h2>OpenAlong {{release.product_version}}</h2>
+<p>{% if release.released %}发布于 {{release.published_at}}{% else %}当前构建尚未核实正式发布记录。{% if release.published_version %}已发布版本 {{release.published_version}}。{% endif %}{% endif %}</p>
+<article><h3>本版变化</h3><p>{{release.notes}}</p>
+<p>本地插件分发版本 {{release.package_version}}。仅使用远程 MCP 时无需更新本地插件。</p>
+<a href="/install">查看安装说明</a></article>
+{% for item in release.history %}<details><summary>{{item.version}} · {{item.date}}</summary><p>{{item.notes}}</p></details>{% endfor %}
+<h2>我的数据</h2>
+{% for name in ("个人记忆","项目历史") %}<article><h3>{{name}}</h3>
+<p>{{"已加密" if protected else "当前数据已加密，历史副本待处理"}}</p></article>{% endfor %}
+<p>最近一次状态提交 {{recovery_time|stamp}}。{% if local_recovery %}恢复材料由本实例自行保管。同机副本无法保证整机故障后的恢复。{% else %}恢复时需要独立保管的最新状态和密钥。多用户实例从备份恢复后需要重新授权。{% endif %}</p>
+{% if backups %}<p>备份检查时间 {{backups.checked|stamp}}。{% if backups.latest %}上次核验时最新的有效备份创建于 {{backups.latest|stamp}}。{% if backups.latest+518400<=now %}最近的恢复点将在一天内过期。{% endif %}{% else %}未确认有可用的日常备份。{% endif %}{% if backups.stale or backups.unverified %}备份状态待复核。{% endif %}</p>{% else %}<p>日常备份状态尚未核实。</p>{% endif %}
+<p>平台按账号加密存储。已获授权的服务端可以解密，用于检索、跨端读写及你开启的整理。已授权的 Agent 会收到所选范围的内容。只有另行同意才会发送给整理模型。运维日志不保存正文。</p>
+<p>你可以在个人记忆中关闭整理、导出或删除。停用账号会保留数据。本实例的加密备份从生成起最多七天有效，过期后禁止恢复并由部署者负责清理。外部模型、已下载的文件和对话中的副本需另行处理。</p>
+<a href="/console/memory">管理个人记忆</a> · <a href="/console/agents">查看连接授权</a>
 {% elif tab=='home' %}
 <p>当前账号　<code>{{user.owner}}</code></p>
 <div class="grid"><a class="metric" href="/console/agents"><b>{{hosts|length}}</b> Agent 连接 ↗</a><a class="metric" href="/console/services"><b>{{links|rejectattr("status","equalto","removed")|list|length}}</b> 我的服务 ↗</a></div>
@@ -140,6 +155,17 @@
 <h2>待本人确认</h2>
 {% if review_count %}<a class="row" href="/console/memory#advice">记忆有分歧 <small>{{review_count}} 项待核对 →</small></a>{% endif %}
 {% for t in pending %}<a class="row" href="/console/{{'memory' if t.note else 'services'}}">{{'是否保存记忆' if t.note else '业务申请 · ' ~ t.name}}<small>{{t.created|stamp}}</small></a>{% endfor %}{% if not pending and not review_count %}<p>暂无待确认的事项。</p>{% endif %}
+<article><details><summary>我的请求与诊断摘要</summary>
+<p>仅显示本人近期请求。可删减后手动复制给运维，页面不会发送摘要。分享请求号不授予查询权。</p>
+{% for r in diagnostic_rows %}
+<details data-diagnostic><summary>{{r.time|stamp}} · {{r.operation}} · {{r.result}} · <code>{{r.request_id}}</code></summary>
+{% for k,label in [('request_id','请求号'),('operation','操作'),('stage','阶段'),('result','结果'),('error','错误类别'),('version','服务版本'),('elapsed_ms','耗时（毫秒）'),('time','时间（秒）')] %}
+{% if r.get(k) != none %}{{check("include",label ~ "　" ~ r[k],label ~ "　" ~ r[k],k in ('request_id','result'))}}{% endif %}
+{% endfor %}
+<label>复制前预览，可删减或补充脱敏复现步骤<textarea rows="4" spellcheck="false" autocomplete="off"></textarea></label>
+<button type="button" data-copy-summary>复制选定摘要</button> <button type="button" class="quiet" data-cancel-summary>取消</button>
+<small role="status"></small></details>
+{% else %}<p>暂无近期记录。</p>{% endfor %}</details></article>
 {% elif tab=='agents' %}
 <article><h2>连接新的 Agent</h2><code>{{endpoint}}</code><p>在客户端添加此 MCP 地址。支持 OAuth 的客户端可直接登录并同意。使用 Key 时把它存入客户端的安全凭据栏，以 Bearer 请求头发送，勿填入网址或对话。</p>
 <form class="inline" action="/actions" method="post">{{post("create")}}<input name="name" required maxlength="128" aria-label="连接名称" placeholder="连接名称，例如工作电脑"><button>创建 MCP Key</button></form><small>{% if shared %}新连接可使用已开放的范围。{{shared.summary}}。{% else %}新连接默认无权限。{% endif %}连续闲置 90 天后需重新授权。</small></article>
@@ -197,6 +223,7 @@
 {% if shared %}{{policy.scope('project',p.id,project_rights,'项目权限')}}{% else %}<details><summary>管理权限</summary>{% for h in hosts %}{{grants(h,'project',p.id,h.name ~ ' · ' ~ h.id[:8],project_rights)}}{% else %}请先连接 Agent。{% endfor %}</details>{% endif %}</article>
 {% else %}<article>还没有项目。{% if shared %}开启建项后，可在 Agent 中说出项目名称和目标。{% else %}先在 <a href="/console/agents">Agent 连接</a> 开启创建项目，随后在对话中说出项目名称和目标。{% endif %}</article>{% endfor %}
 {% elif tab=='memory' %}
+<p>记忆按账号加密，服务端按授权解密。<a href="/console/protection">了解 Agent、模型和备份的使用范围</a></p>
 {% if memory_console %}{% include 'console_memory.html' %}{% endif %}
 {{review_list(pending|selectattr("note"))}}
 <p id="current-memory">默认关闭自动保存。开启后，Agent 可以保存你明确表达的普通长期偏好。敏感条目不会继承集合权限。</p>
@@ -262,7 +289,7 @@
 <form class="inline" method="get"><input aria-label="搜索" name="q" placeholder="输入账号或邀请编号" value="{{q}}"><button class="secondary">查找</button></form>
 <article><h2>邀请注册</h2>
 <form method="post" action="/actions" class="inline">{{post('invite')}}<select name="days" aria-label="有效期"><option value="1">1 天</option><option value="7" selected>7 天</option><option value="30">30 天</option></select><button>生成邀请</button></form>
-<p>私下发送邀请码，受邀者在官网根地址注册。</p>
+<p>私下发送邀请码，受邀者在本实例的网站首页注册。</p>
 {% for i in invites %}<div class="row"><div>{{i.id}}<br><small>{{'已使用 · ' ~ i.used if i.used else '已撤回' if i.revoked else '已过期' if i.expires<=now else '可用至 ' ~ i.expires|stamp}}</small></div>
 {% if not i.used and not i.revoked and i.expires>now %}<form method="post" action="/actions">{{post("cancel_invite",i.id)}}<button class="quiet">撤回</button></form>{% endif %}</div>{% endfor %}</article>
 <article><h2>账号</h2>

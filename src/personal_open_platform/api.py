@@ -29,6 +29,7 @@ from .contracts import (
     ServicePut,
 )
 from .database import Database
+from .hub.release_info import PRODUCT_VERSION
 from .settings import Settings
 
 AUDIENCE = "personal-open-platform"
@@ -113,7 +114,7 @@ def create_app(settings: Settings, *, now: Callable[[], float] = time.time):
     database = Database(settings.data_root)
     app = FastAPI(
         title="Personal Open Platform",
-        version="0.1.0",
+        version=PRODUCT_VERSION,
         description=(
             "Local developer control plane. Platform API keys only authorize "
             "this control plane. Approval creates an entitlement; no provider "

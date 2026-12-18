@@ -17,7 +17,7 @@ for (const button of document.querySelectorAll("[data-copy]")) {
     const content = document.getElementById(button.dataset.copy);
     try {
       await navigator.clipboard.writeText(content.textContent);
-      notice.textContent = button.dataset.copy === "prompt" ? copiedPrompt : copiedCommand;
+      notice.textContent = content.tagName === "PRE" ? copiedCommand : copiedPrompt;
     } catch {
       window.getSelection().selectAllChildren(content);
       notice.textContent = zh ? "已选中文字，请手动复制。" : "Text selected. Copy it manually.";

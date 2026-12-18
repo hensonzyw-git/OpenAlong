@@ -1,5 +1,6 @@
 """Versioned preferences. Import, export and undo require the owner."""
 
+import hmac
 import json
 import re
 
@@ -496,6 +497,51 @@ def confirm(db, hub, owner, task, accept):
     )
 
 
+def impact(db, hub, row):
+    """Pin the selected revision, dependencies, session and restoration epoch."""
+    from .protected import derive
+
+    mid = row["id"]
+    refs = {}
+    for table, column in (
+        ("history", "memory"),
+        ("memory_names", "memory"),
+        ("memory_change_refs", "memory"),
+        ("memory_candidates", "memory"),
+        ("import_items", "memory"),
+        ("import_results", "memory"),
+        ("memory_stops", "target"),
+    ):
+        refs[table] = [
+            tuple(v)
+            for v in db.execute(
+                f"SELECT * FROM {table} WHERE {column}=? ORDER BY rowid", (mid,)
+            )
+        ]
+    rev = details(db, mid)["revision"]
+    payload = [
+        row["owner"],
+        mid,
+        row["version"],
+        rev,
+        refs,
+        hub.storage.term,
+        getattr(hub, "_token", None),
+    ]
+    stamp = hmac.digest(
+        derive(hub.storage.key, "selection"),
+        json.dumps(payload, sort_keys=True).encode(),
+        "sha256",
+    ).hex()
+    return {
+        "token": f"{mid}.{row['version']}.{stamp}",
+        "history": len(refs["history"]),
+        "aliases": max(0, len(refs["memory_names"]) - 1),
+        "drafts": len(refs["import_items"]),
+        "pending": len(refs["memory_candidates"]),
+    }
+
+
 def manage(
     hub,
     owner,
@@ -509,6 +555,7 @@ def manage(
     restore=None,
     confirmed=False,
     web_token=None,
+    preview=None,
 ):
     with hub.db(True) as db:
         if web_token is not None:
@@ -523,6 +570,13 @@ def manage(
             require(old)
             require(old["version"] == version, "version_conflict", 409)
             if operation == "delete":
+                if preview is not None or hub.managed:
+                    require(confirmed, "confirmation_required", 409)
+                    require(
+                        preview == impact(db, hub, old)["token"],
+                        "version_conflict",
+                        409,
+                    )
                 from . import consolidation, semantic
 
                 consolidation.purge(db, owner, mid)
@@ -564,28 +618,32 @@ def manage(
 
 
 def export_memories(hub, owner, ids, *, format="pop.memory/1"):
-    require(format in ("pop.memory/1", "pop.memory/2"), "invalid_bundle", 400)
     with hub.db() as db:
-        sources = dict(db.execute("SELECT id, name FROM hosts WHERE owner=?", (owner,)))
-        items = [
-            {
-                **public(r),
-                "source": sources.get(r["source"], r["source"]),
-                "sensitive": bool(r["sensitive"]),
-            }
-            for r in db.execute("SELECT * FROM memories WHERE owner=?", (owner,))
-            if r["id"] in ids and effective(db, r)
-        ]
-        require(items and len(items) == len(set(ids)), "invalid_selection", 400)
-        if format == "pop.memory/2":
-            for item in items:
-                item.pop("source")
-                item.pop("changed")
-                rel = details(db, item["id"])
-                rel.pop("revision")
-                item.update(rel)
-            return {"format": format, "entries": items}
-        return {"format": format, "items": items}
+        return export_rows(db, owner, ids, format)
+
+
+def export_rows(db, owner, ids, format):
+    require(format in ("pop.memory/1", "pop.memory/2"), "invalid_bundle", 400)
+    sources = dict(db.execute("SELECT id, name FROM hosts WHERE owner=?", (owner,)))
+    items = [
+        {
+            **public(r),
+            "source": sources.get(r["source"], r["source"]),
+            "sensitive": bool(r["sensitive"]),
+        }
+        for r in db.execute("SELECT * FROM memories WHERE owner=?", (owner,))
+        if r["id"] in ids and effective(db, r)
+    ]
+    require(items and len(items) == len(set(ids)), "invalid_selection", 400)
+    if format == "pop.memory/2":
+        for item in items:
+            item.pop("source")
+            item.pop("changed")
+            rel = details(db, item["id"])
+            rel.pop("revision")
+            item.update(rel)
+        return {"format": format, "entries": items}
+    return {"format": format, "items": items}
 
 
 def copied_memories(raw, source, collection):

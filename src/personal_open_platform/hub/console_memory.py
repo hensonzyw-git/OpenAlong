@@ -81,7 +81,9 @@ def decorate(site, token, data):
             (owner,),
         ).fetchall()
         data["memories"] = [
-            dict(m, details=memory.details(db, m["id"]))
+            dict(
+                m, details=memory.details(db, m["id"]), impact=memory.impact(db, hub, m)
+            )
             for m in db.execute(
                 f"SELECT * FROM memories WHERE id IN ({accounts.CURRENT_MEMORY_IDS}) ORDER BY changed DESC",
                 (owner, now()),
@@ -171,7 +173,12 @@ def action(site, token, owner, f):
                 topic=f.get("topic", ""),
                 value=f.get("value", ""),
                 restore=int(f["restore"]) if restoring else None,
-                confirmed=f.get("sensitive") == "yes",
+                confirmed=(
+                    f.get("confirm") == "yes"
+                    if op == "mem_delete"
+                    else f.get("sensitive") == "yes"
+                ),
+                preview=f.get("preview", "") if op == "mem_delete" else None,
             )
         elif op in {"mem_rule", "mem_stop"}:
             groups = f.getlist("groups") if op == "mem_rule" else []

@@ -178,7 +178,7 @@
 <details><summary>导出所选记忆</summary>
 <p>下载可重新迁入 OpenAlong 的 JSON 副本，保留现值、别名、场景和来源依据。不含账号、权限、模型授权。其他应用需支持此格式才能直接导入。</p>
 <form method="post" enctype="multipart/form-data" action="/actions/transfer">{{post("tr_export")}}
-{% for m in memories %}{{check("mid",m.id ~ "." ~ m.version,m.collection ~ ' / ' ~ m.topic ~ ' · v' ~ m.version ~ (' · 敏感' if m.sensitive else ''))}}{% else %}<p>当前没有可导出的记忆。</p>{% endfor %}
+{% for m in memories %}{{check("mid",m.impact.token,m.collection ~ ' / ' ~ m.topic ~ ' · v' ~ m.version ~ (' · 敏感' if m.sensitive else ''))}}{% else %}<p>当前没有可导出的记忆。</p>{% endfor %}
 {% if memories %}<button>下载副本</button><small>每次最多 500 项、1 MB。请妥善保管下载的明文。</small>{% endif %}</form>
 </details>
 {% if migration %}</article>{% endif %}

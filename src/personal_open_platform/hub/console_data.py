@@ -20,6 +20,7 @@ PAGES = {
     "projects": "项目历史",
     "memory": "个人记忆",
     "services": "我的服务与任务",
+    "protection": "版本与数据保护",
     "admin": "用户管理",
 }
 MEMORY = {"read": "读取", "update": "写入（新增和更正）", "auto": "自动保存"}
@@ -136,6 +137,18 @@ def snapshot(hub, endpoints, token, tab, q=""):
             "now": now(),
             "endpoint": hub.continuous.resource,
         }
+        if tab == "protection":
+            from .release_info import release_info
+
+            state = hub.storage.state()
+            data.update(
+                release=release_info(),
+                protected=state["verified"],
+                recovery_time=state["created"],
+                backups=hub.storage.backup_status(state),
+                local_recovery=not hub.managed,
+            )
+            return data
         if tab == "admin":
             data["members"] = db.execute(
                 "SELECT owner,enabled,admin,created FROM members WHERE instr(owner,?) ORDER BY created DESC",

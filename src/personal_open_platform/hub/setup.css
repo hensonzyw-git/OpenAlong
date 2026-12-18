@@ -9,6 +9,9 @@
 .install .welcome p{font-size:1.1rem;max-width:36em}
 .install .prompt-card,.install .choices{background:#fff;border:1px solid var(--edge);padding:clamp(20px,4vw,32px);border-radius:20px}
 .install .prompt-card{box-shadow:0 12px 38px #1641360c}
+.install .prompt-card+.prompt-card{margin-top:16px}
+.install #upgrade{user-select:all;overflow-wrap:anywhere;line-height:1.7}
+.install .release-source{font-size:.9rem;color:var(--muted);overflow-wrap:anywhere}
 .install #prompt{color:var(--ink);font-size:1.16rem;line-height:1.8;margin:0 0 22px;overflow-wrap:anywhere;user-select:all}
 .install .tools{justify-content:flex-start;gap:22px}
 .install #copied{margin:0;padding:6px 0;min-height:34px;font-size:.93rem;color:var(--green)}

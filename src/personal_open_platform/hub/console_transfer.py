@@ -56,13 +56,13 @@ def _materials(db, owner, batch, exclude=(), drafts_only=False):
 def _download(hub, owner, selected):
     require(0 < len(selected) <= 500, "invalid_selection", 400)
     ids = [key.partition(".")[0] for key in selected]
-    data = memory.export_memories(hub, owner, ids, format="pop.memory/2")
     with hub.db() as db:
+        data = memory.export_rows(db, owner, ids, "pop.memory/2")
         for entry in data["entries"]:
             mid = entry["id"]
             current = memory.owned(db, owner, mid)
             require(
-                f"{mid}.{entry['version']}" in selected
+                memory.impact(db, hub, current)["token"] in selected
                 and current["version"] == entry["version"]
                 and memory.effective(db, current),
                 "version_conflict",

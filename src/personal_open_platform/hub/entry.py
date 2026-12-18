@@ -1,8 +1,6 @@
 """One implementation for Streamable HTTP MCP and authenticated JSON calls."""
 
 import contextlib
-import logging
-import sqlite3
 from pathlib import Path
 from time import monotonic
 from urllib.parse import urlsplit
@@ -18,6 +16,7 @@ from starlette.concurrency import run_in_threadpool
 
 from . import memory, projects, review_access, review_mcp, services
 from .mcp import AuthorizationError, bearer_challenge, protected_resource_metadata
+from .release_info import PRODUCT_VERSION, RELEASE_HEADER, release_info
 from .services import obj
 from .store import Fault, encode, now, require, uid
 from .tokens import TokenVerifier, authenticate
@@ -135,7 +134,7 @@ TOOLS = {
                 "outcome": BODY,
                 "next_step": BODY,
             },
-            ["project_id", "idempotency_key", "kind", "text"],
+            ["project_id", "idempotency_key", "kind", "text", "mode"],
         ),
         False,
     ),
@@ -208,6 +207,8 @@ def definitions(hub, host, endpoints):
 async def dispatch(hub, host, endpoints, name, data, client, *, review_origin=None):
     info = definitions(hub, host, endpoints).get(name)
     require(info, "unknown_or_denied_tool", 403)
+    if name == "project.append" and isinstance(data, dict):
+        require("mode" in data, "missing_project_append_mode", 400)
     require(
         jsonschema.Draft202012Validator(info[1]).is_valid(data),
         "invalid_arguments",
@@ -301,9 +302,10 @@ async def execute(hub, host, endpoints, name, data, client, *, review_origin=Non
     except Fault as e:
         result = {"error": e.code}
         status = e.status
-    except (OSError, ValueError, sqlite3.Error) as e:
-        logging.getLogger(__name__).error("Tool failure %s %s", ref, type(e).__name__)
-        result = {"error": "internal_error"}
+    except Exception as e:  # noqa: BLE001 -- upstream messages must not be echoed to callers.
+        from .diagnostics import failure
+
+        result = {"error": failure(e)}
         status = 500
     action = (
         name
@@ -323,9 +325,30 @@ async def execute(hub, host, endpoints, name, data, client, *, review_origin=Non
         and not services.read_success(result["result"])
     ):
         outcome = "business_unsuccessful"
-    hub.audit(
-        host, action, outcome, ref, used_at=received if used else None, started=started
-    )
+    if name == "recall_memory" and status == 200:
+        outcome = "hit" if result.get("matches") else "miss"
+    if outcome == "integrity_failed":
+        from .diagnostics import record
+
+        record(
+            hub,
+            host.owner,
+            action,
+            "storage",
+            outcome,
+            error=outcome,
+            ref=ref,
+            elapsed=round(1000 * (monotonic() - started)),
+        )
+    else:
+        hub.audit(
+            host,
+            action,
+            outcome,
+            ref,
+            used_at=received if used else None,
+            started=started,
+        )
     return {**result, "request_id": ref}, status
 
 
@@ -392,7 +415,7 @@ def complete_portal(hub, host, endpoints):
 
 
 def mcp_manager(hub, endpoints, client, memory_only, portal_for, server_name):
-    server = Server(server_name)
+    server = Server(server_name, version=PRODUCT_VERSION)
 
     def allowed():
         host = server.request_context.request.scope["pop.host"]
@@ -476,6 +499,28 @@ def mcp_manager(hub, endpoints, client, memory_only, portal_for, server_name):
     @server.call_tool(validate_input=False)
     async def call_tool(name, arguments):
         host = server.request_context.request.scope["pop.host"]
+        try:
+            return await run_tool(host, name, arguments)
+        except Exception as exc:  # noqa: BLE001 -- MCP's default handler would return exception text.
+            from . import diagnostics
+
+            code = diagnostics.failure(exc)
+            stage = (
+                "storage"
+                if code == "integrity_failed"
+                else "approval"
+                if name in review_mcp.SPECS
+                else "mcp"
+            )
+            ref = diagnostics.record(hub, host.owner, name, stage, code, error=code)
+            result = {"error": code, "request_id": ref}
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=encode(result))],
+                isError=True,
+                structuredContent=result,
+            )
+
+    async def run_tool(host, name, arguments):
         meta = server.request_context.meta
         metadata = meta.model_dump(by_alias=True) if meta is not None else {}
         if name in review_mcp.SPECS:
@@ -485,14 +530,19 @@ def mcp_manager(hub, endpoints, client, memory_only, portal_for, server_name):
         portal = portal_for(host)
         if portal is not None:
             if name not in portal:
+                from .diagnostics import record
+
+                ref = record(
+                    hub, host.owner, name, "mcp", "read_only", error="forbidden"
+                )
                 return types.CallToolResult(
-                    content=[types.TextContent(type="text", text="read_only")],
+                    content=[types.TextContent(type="text", text="read_only · " + ref)],
                     isError=True,
-                    structuredContent={"error": "read_only"},
+                    structuredContent={"error": "read_only", "request_id": ref},
                 )
             name = portal[name]
         if memory_only and name not in allowed():
-            raise ValueError("Unavailable tool")
+            raise Fault("unavailable_tool", 403)
         data, status = await execute(
             hub,
             host,
@@ -598,6 +648,10 @@ def create_entry(
     async def lifespan(app):
         async with contextlib.AsyncExitStack() as stack:
             await stack.enter_async_context(manager.run())
+            if hub.managed and not personal_service and not read_only:
+                from . import diagnostics
+
+                await stack.enter_async_context(diagnostics.running(hub))
             if (
                 complete
                 and not personal_service
@@ -714,12 +768,41 @@ def create_entry(
             return hub.authenticate(None, aud, claims)
         return hub.authenticate(token, aud)
 
+    release_sequence = release_info()["sequence"]
+
     class Guard:
         def __init__(self, audience):
             self.audience = audience
 
         async def __call__(self, scope, receive, send):
             req = Request(scope, receive)
+            from . import diagnostics
+
+            def reject(
+                code, status, headers=None, owner=None, operation="authorization"
+            ):
+                ref = diagnostics.record(
+                    hub,
+                    owner,
+                    operation,
+                    "storage"
+                    if code == "integrity_failed"
+                    else "identity"
+                    if owner is None
+                    else "mcp",
+                    code,
+                    error=code,
+                )
+                return JSONResponse(
+                    {"error": code, "request_id": ref},
+                    status_code=status,
+                    headers={
+                        **(headers or {}),
+                        "X-Request-Id": ref,
+                        "Cache-Control": "no-store",
+                    },
+                )
+
             try:
                 require(req.headers.get("origin") in (None, origin))
                 require(
@@ -743,14 +826,14 @@ def create_entry(
                     )
                     if e.code == "access_expired":
                         headers["OpenAlong-Auth"] = "expired-before-dispatch"
-                return await JSONResponse(
-                    {"error": getattr(e, "code", "authentication_failed")},
-                    status_code=e.status,
-                    headers=headers,
+                return await reject(
+                    getattr(e, "code", "authentication_failed"), e.status, headers
                 )(scope, receive, send)
+            except Exception as e:  # noqa: BLE001 -- authentication boundary, return a safe code only.
+                return await reject(diagnostics.failure(e), 503)(scope, receive, send)
             if scope["path"].startswith("/tools/"):
                 if req.method != "POST":
-                    return await JSONResponse({"error": "method"}, 405)(
+                    return await reject("method", 405, owner=host.owner)(
                         scope, receive, send
                     )
                 try:
@@ -759,23 +842,47 @@ def create_entry(
                     portal = portal_for(host)
                     if portal is not None:
                         if name not in portal:
-                            return await JSONResponse({"error": "read_only"}, 403)(
-                                scope, receive, send
-                            )
+                            return await reject(
+                                "read_only", 403, owner=host.owner, operation=name
+                            )(scope, receive, send)
                         name = portal[name]
                     if memory_only and name not in ("recall_memory", "save_memory"):
-                        return await JSONResponse({"error": "unavailable_tool"}, 403)(
-                            scope, receive, send
-                        )
+                        return await reject(
+                            "unavailable_tool", 403, owner=host.owner, operation=name
+                        )(scope, receive, send)
                     result, status = await execute(
                         hub, host, endpoints, name, data, client
                     )
-                except (ValueError, UnicodeError):
-                    result, status = {"error": "invalid_json"}, 400
+                except Exception as exc:  # noqa: BLE001 -- never echo parser input or storage exceptions.
+                    code = diagnostics.failure(exc)
+                    invalid = (
+                        isinstance(exc, (ValueError, UnicodeError))
+                        and code != "integrity_failed"
+                    )
+                    return await reject(
+                        "invalid_json" if invalid else code,
+                        400 if invalid else 503,
+                        owner=host.owner,
+                    )(scope, receive, send)
                 return await JSONResponse(
                     result, status, headers={"Cache-Control": "no-store"}
                 )(scope, receive, send)
-            await manager.handle_request(scope, receive, send)
+
+            async def signal(message):
+                if (
+                    release_sequence
+                    and message["type"] == "http.response.start"
+                    and 200 <= message["status"] < 300
+                ):
+                    message.setdefault("headers", []).append(
+                        (
+                            RELEASE_HEADER.lower().encode(),
+                            str(release_sequence).encode(),
+                        )
+                    )
+                await send(message)
+
+            await manager.handle_request(scope, receive, signal)
 
     for aud, path in audiences.items():
         app.mount(path, Guard(aud))

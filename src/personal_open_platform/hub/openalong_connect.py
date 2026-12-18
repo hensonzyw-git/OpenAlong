@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 import secrets
+import subprocess
 import sys
 import time
 import webbrowser
@@ -20,11 +21,15 @@ from .desktop_review import ReviewForms
 from .keychain import LocalKeychain
 from .wire_values import encode, now
 
-# Bound once when the website builds this zipapp.
 RESOURCE = ""
 ORIGIN = RESOURCE.removesuffix("/mcp/")
+PACKAGE_VERSION = "development"
 SCOPES = ("platform.use", "memory.write", "project.append", "service.request")
 HOSTS = {"codex": ("Codex", 49673), "claude": ("Claude Code", 49674)}
+
+
+def client_id(host):
+    return "openalong-local-" + host
 
 
 def keychain_account(host):
@@ -36,10 +41,6 @@ def keychain_account(host):
         + ":"
         + host
     )
-
-
-def client_id(host):
-    return "openalong-local-" + host
 
 
 def registrations():
@@ -58,7 +59,7 @@ class Failure(Exception):
 
 
 @contextmanager
-def process_lock(folder, host):
+def process_lock(folder, host, *, shared=False):
     import fcntl
 
     if folder.parent.is_symlink():
@@ -76,8 +77,14 @@ def process_lock(folder, host):
         ),
         "rb+",
     ) as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
         yield
+
+
+class MCPReply(dict):
+    """Only the HTTP response header can carry the optional release hint."""
+
+    sequence = 0
 
 
 def post(path, body, bearer=None):
@@ -103,7 +110,13 @@ def post(path, body, bearer=None):
         if r.status not in (200, 202, 204):
             raise Failure("upstream_failed")
         data = r.read()
-        return json.loads(data) if data else None
+        body = json.loads(data) if data else None
+        if path == "/mcp/" and isinstance(body, dict):
+            body = MCPReply(body)
+            signal = r.getheader("OpenAlong-Release", "")
+            if signal.isascii() and signal.isdigit() and len(signal) <= 19:
+                body.sequence = int(signal)
+        return body
     finally:
         conn.close()
 
@@ -159,6 +172,59 @@ def login_callback(port, url, state):
 class Bridge:
     def __init__(self, host, folder, vault):
         self.host, self.folder, self.vault = host, folder, vault
+        self.hint = self.checked = 0
+
+    def check_version(self, hint, *, idle=False):
+        if PACKAGE_VERSION == "development":
+            return
+        current = now()
+        if not idle and hint <= self.hint and current - self.checked < 300:
+            return
+        self.hint, self.checked = max(hint, self.hint), current
+        folder = Path.home() / ".openalong/setup" / self.host
+        installer = "plugins/openalong/openalong.py"
+        script = folder / installer
+        try:
+            receipt = json.loads((folder / "receipt.json").read_bytes())
+            if (
+                receipt.get("resource") != RESOURCE
+                or not receipt.get("publisher")
+                or receipt.get("version") != PACKAGE_VERSION
+                or receipt.get("connection") != "bridge"
+                or folder.is_symlink()
+                or script.is_symlink()
+                or hashlib.sha256(script.read_bytes()).hexdigest()
+                != receipt["files"][installer]
+            ):
+                return
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    "-I",
+                    str(script),
+                    "background",
+                    "--host",
+                    self.host,
+                    "--event",
+                    "idle" if idle else "bridge",
+                    "--hint",
+                    str(hint),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            subprocess.SubprocessError,
+        ):
+            # A local update failure must never discard or replay the business reply.
+            return
 
     def token(self, fields):
         start = now()
@@ -260,6 +326,8 @@ class Bridge:
 
     def send(self, message):
         reply = post("/mcp/", message, self.access())
+        if isinstance(reply, MCPReply):
+            self.check_version(reply.sequence)
         if "id" not in message:
             return
         if (
@@ -324,7 +392,14 @@ def main():
         vault = LocalKeychain(keychain_account(args.host))
         bridge = Bridge(args.host, Path.home() / ".openalong" / "sessions", vault)
         if args.command == "serve":
-            bridge.serve()
+            # Keep the on-disk pairing stable through all outstanding approvals.
+            with process_lock(
+                Path.home() / ".openalong/updates" / args.host, "bridge", shared=True
+            ):
+                bridge.serve()
+            # Only a clean EOF offers an idle window. The installer rechecks
+            # the policy, staged release and lock in case another session lives.
+            bridge.check_version(0, idle=True)
             return 0
         if args.command == "login":
             bridge.login(new_connection=args.new_connection)

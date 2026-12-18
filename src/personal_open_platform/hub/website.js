@@ -204,3 +204,33 @@ if (memoryFilter) {
   memoryFilter.addEventListener("input", filterMemories);
   filterMemories();
 }
+
+// Preview and edits stay on this device. No network or browser storage.
+for (const item of document.querySelectorAll("[data-diagnostic]")) {
+  const summary = item.querySelector("textarea");
+  const result = item.querySelector("[role=status]");
+  function preview() {
+    const fields = Array.from(item.querySelectorAll("input:checked"));
+    summary.value = fields.map(field => field.value).join("\n");
+    result.textContent = "";
+  }
+  item.addEventListener("change", event => {
+    if (event.target.matches("input")) preview();
+  });
+  item.querySelector("[data-copy-summary]").addEventListener("click", async () => {
+    if (!summary.value.trim()) return;
+    try {
+      await navigator.clipboard.writeText(summary.value);
+      result.textContent = "已复制，尚未发送。";
+    } catch {
+      summary.select();
+      result.textContent = "请手动复制所选内容。";
+    }
+  });
+  item.querySelector("[data-cancel-summary]").addEventListener("click", () => {
+    item.querySelectorAll("input").forEach(field => field.checked = field.defaultChecked);
+    preview();
+    item.open = false;
+  });
+  preview();
+}
