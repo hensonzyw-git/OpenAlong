@@ -9,6 +9,7 @@ from test_memory_multi_integration import agent
 from test_organizer import Case
 
 from personal_open_platform.hub import memory, semantic, weekly
+from personal_open_platform.hub.release_info import PRODUCT_VERSION
 from personal_open_platform.hub.store import Fault, now
 
 domain = web.domain
@@ -300,7 +301,8 @@ def test_protection_and_changed_details_invalidate_confirmation(domain):
     assert post(u, "mem_add", topic="合成主题", value="示例内容").status_code == 303
     info = u.http.get("/console/protection")
     assert info.status_code == 200
-    assert "OpenAlong 0.3.0" in info.text and "已获授权的服务端可以解密" in info.text
+    assert f"OpenAlong {PRODUCT_VERSION}" in info.text
+    assert "已获授权的服务端可以解密" in info.text
     assert "尚未核实" in info.text and "示例内容" not in info.text
     with domain.hub.db() as db:
         (mid,) = db.execute(

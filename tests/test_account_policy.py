@@ -162,6 +162,127 @@ def test_shared_memory_and_explicit_override(app):
     assert not selected(d, b, topic)
 
 
+def test_memory_policy_is_opt_in_scoped_and_checked_again_at_write(app):
+    d, u = app, app.admin
+    a, b = u.key("A")[1], u.key("B")[1]
+    other = Browser(d).login("another", d.admin.invite()).key("C")[1]
+    query = {"query": "阅读习惯"}
+    disabled = {"can_save": True, "can_auto_save": False}
+    enabled = {"can_save": True, "can_auto_save": True}
+    blocked = {"can_save": False, "can_auto_save": False}
+
+    def policy_for(key):
+        return rpc(d.http, key, "recall_memory", {**query, "include_policy": True})
+
+    def counts():
+        with d.hub.db() as db:
+            return tuple(
+                db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                for table in ("confirmations", "memory_candidates", "memories")
+            )
+
+    def save(key, **args):
+        return rpc(
+            d.http,
+            key,
+            "save_memory",
+            {
+                "topic": query["query"],
+                "value": "先列出取舍",
+                "mode": "automatic",
+                **args,
+            },
+        )
+
+    assert "default_policy" not in rpc(d.http, a, "recall_memory", query)
+    before = counts()
+    assert policy_for(a)["default_policy"] == disabled
+    assert save(a)["error"] == "auto_save_disabled"
+    for invalid in ("", "auto", "confirmed", None, 1, False):
+        assert save(a, mode=invalid)["error"] == "invalid_arguments"
+    assert counts() == before
+    set_rule(u, "collection", "个人", ["read", "update", "auto"])
+    assert policy_for(a)["default_policy"] == enabled
+    saved = save(a)
+    assert saved["status"] == "saved"
+    hit = policy_for(b)["matches"][0]
+    assert hit["policy"] == enabled and hit["id"] == saved["id"]
+    assert "policy" not in selected(d, b, query["query"])[0]
+    assert policy_for(other)["matches"] == []
+    assert policy_for(other)["default_policy"] == disabled
+
+    edit = {"memory_id": hit["id"], "version": hit["version"], "value": "先写结论"}
+    assert save(b, **edit)["status"] == "saved"
+    second = policy_for(a)["matches"][0]
+    assert second["id"] == hit["id"] and second["version"] == hit["version"] + 1
+    assert second["value"] == edit["value"]
+    assert save(a, **{**edit, "value": "先写时间"})["error"] == "version_conflict"
+    edit.update(version=second["version"], value="先写要点")
+    set_rule(u, "memory", hit["id"], ["read", "update"])
+    before = counts()
+    assert policy_for(b)["default_policy"] == enabled
+    assert policy_for(b)["matches"][0]["policy"] == disabled
+    assert save(a, **edit)["error"] == "auto_save_disabled"
+    assert counts() == before
+    assert save(a, mode="requested", **edit)["status"] == "pending_confirmation"
+    assert policy_for(b)["matches"][0]["value"] == "先写结论"
+    set_rule(u, "memory", hit["id"], ["read"])
+    assert policy_for(a)["matches"][0]["policy"] == blocked
+    assert save(b, **edit).get("error")
+    set_rule(u, "memory", hit["id"], [])
+    assert policy_for(a)["matches"] == []
+    set_rule(u, "collection", "个人", ["read"])
+    assert policy_for(b)["default_policy"] == blocked
+
+
+def test_read_token_and_positive_item_policy_override(app):
+    d = app
+    user = Browser(d).login("reader", d.admin.invite())
+    key = user.key("writing client")[1]
+    read_only = agent(d, "reader", [])().json()["access_token"]
+    assert "save_memory" not in listed(d, read_only)
+    args = {"topic": "图表样式", "value": "优先折线图"}
+    query = {"query": args["topic"], "include_policy": True}
+    # Legacy calls still respect the owner's confirmed policy in either state.
+    pending = rpc(d.http, key, "save_memory", args)
+    assert pending["status"] == "pending_confirmation"
+    assert user.post("note", target=pending["task"], answer="no").status_code == 303
+    grant = ["read", "update", "auto"]
+    set_rule(user, "collection", "个人", grant)
+    saved = rpc(d.http, key, "save_memory", args)
+    assert saved["status"] == "saved"
+    read = rpc(d.http, read_only, "recall_memory", query)
+    assert (
+        read["default_policy"]
+        == read["matches"][0]["policy"]
+        == {
+            "can_save": False,
+            "can_auto_save": False,
+        }
+    )
+    set_rule(user, "collection", "个人", ["read", "update"])
+    set_rule(user, "memory", saved["id"], grant)
+    current = rpc(d.http, key, "recall_memory", query)
+    assert not current["default_policy"]["can_auto_save"]
+    row = current["matches"][0]
+    assert row["policy"]["can_auto_save"]
+    assert (
+        rpc(
+            d.http,
+            key,
+            "save_memory",
+            {
+                **args,
+                "value": "优先柱状图",
+                "mode": "automatic",
+                "memory_id": row["id"],
+                "version": row["version"],
+            },
+        )["status"]
+        == "saved"
+    )
+
+
 def test_approved_remote_tool_and_narrowing(app):
     d, u = app, app.admin
     a = u.key("A")[1]

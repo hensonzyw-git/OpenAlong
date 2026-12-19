@@ -26,9 +26,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 if __package__:
+    from . import daily_rules
     from . import plugin_update as updates
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 WEB = ""
 ROOT_PEM = ""
 CONNECTOR_SHA256 = ""
@@ -366,6 +367,8 @@ def private_folder(path, *, parent=False):
 
 
 def checkpoint(host):
+    if not URL:
+        raise ValueError("instance_package_required")
     base = private_folder(Path.home() / ".openalong", parent=True)
     path = private_folder(base / "checks") / f"{host}-{digest(URL)}.sqlite"
     if path.is_symlink():
@@ -571,12 +574,18 @@ def installer_bytes(web=None, resource=None, root=None, connector_sha256=None):
     script = Path(__file__).read_bytes()
     if not __package__:
         return script
-    marker = b"if __package__:\n    from . import plugin_update as updates\n"
+    marker = (
+        b"if __package__:\n    from . import daily_rules\n"
+        b"    from . import plugin_update as updates\n"
+    )
     if script.count(marker) != 1:
         raise ValueError("missing_update_module")
     script = script.replace(
         marker,
-        Path(updates.__file__).read_bytes() + b"\nupdates = sys.modules[__name__]\n",
+        Path(updates.__file__).read_bytes()
+        + b"\nupdates = sys.modules[__name__]\n"
+        + Path(daily_rules.__file__).read_bytes()
+        + b"\ndaily_rules = sys.modules[__name__]\n",
     )
     for name, value in (
         ("WEB", web),
@@ -698,6 +707,7 @@ def existing_mcp(host):
         and args[:5]
         == ["-I", "-m", "personal_open_platform.hub.desktop", "serve", "--profiles"]
         and args[-4:] == ["--host", host, "--name", "openalong"]
+        and isinstance(args[5], str)
         and Path(args[5]).is_absolute()
         and read_config(Path(args[5])).get(host, {}).get("openalong", {}).get("url")
         == URL
@@ -1504,7 +1514,7 @@ def lifecycle(
             elif (directory / "transaction.json").exists():
                 with bridge_idle(host):
                     recover_update(base / host, host)
-        return managed_lifecycle(
+        result = managed_lifecycle(
             action,
             host,
             new_connection,
@@ -1514,6 +1524,13 @@ def lifecycle(
             automatic,
             approve_changes,
         )
+        if action == "doctor":
+            result["daily_rules"] = rule_report(host)
+        elif action == "update" and automatic and result["status"] == "updated":
+            # An authenticated automatic update has activated the plugin. The
+            # separately consented rules may still need review or a manual retry.
+            result["daily_rules"] = rule_report(host, follow=True)
+        return result
 
 
 def managed_lifecycle(
@@ -1557,7 +1574,7 @@ def managed_lifecycle(
                 )
         return {
             "status": "uninstalled" if receipt else "not_installed",
-            "next": "本地插件移除后请重载。原有 MCP、账号数据和授权保留。请在 Console 的 Agent 连接中断开。",
+            "next": "本地插件移除后请重载。常驻规则可单独移除。原有 MCP、账号数据和授权保留。需要撤权时在 Console 断开连接。",
         }
     existing = existing_mcp(host)
     mode = "existing" if existing else "bridge"
@@ -1769,13 +1786,8 @@ def managed_lifecycle(
     }
 
 
-def detect():
-    hints = {
-        "codex": os.getenv("CODEX_THREAD_ID") or os.getenv("CODEX_CI"),
-        "claude": os.getenv("CLAUDECODE") or os.getenv("CLAUDE_CODE_ENTRYPOINT"),
-    }
-    detected = [h for h, v in hints.items() if v]
-    remote = any(
+def remote_environment():
+    return any(
         os.getenv(k)
         for k in (
             "CODESPACES",
@@ -1784,6 +1796,15 @@ def detect():
             "CODEX_CLOUD_ENVIRONMENT",
         )
     )
+
+
+def detect():
+    hints = {
+        "codex": os.getenv("CODEX_THREAD_ID") or os.getenv("CODEX_CI"),
+        "claude": os.getenv("CLAUDECODE") or os.getenv("CLAUDE_CODE_ENTRYPOINT"),
+    }
+    detected = [h for h, v in hints.items() if v]
+    remote = remote_environment()
     return {
         "resource": URL or None,
         "host": detected[0] if len(detected) == 1 and not remote else None,
@@ -1793,12 +1814,76 @@ def detect():
     }
 
 
+def rule_report(host, *, follow=False):
+    def allowed():
+        return (
+            bool(WEB and ROOT_PEM)
+            and not remote_environment()
+            and policy_auto(instance_home(host))
+            and all(client_state(host, Path.home() / ".openalong/setup" / host))
+        )
+
+    try:
+        return daily_rules.manage_rules(
+            host,
+            "apply" if follow else "status",
+            origin=WEB,
+            resource=URL,
+            publisher=ROOT_PEM,
+            automatic=follow,
+            auto_allowed=allowed if follow else None,
+        )
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        subprocess.SubprocessError,
+    ) as exc:
+        return {
+            "status": "needs_attention",
+            "reason": str(exc)
+            if re.fullmatch("[a-z_]+", str(exc))
+            else type(exc).__name__,
+            "next": f"rules --host {host} --operation preview",
+        }
+
+
+def manual_rules(args):
+    if args.host not in daily_rules.DAILY_HOSTS:
+        raise ValueError("select_current_rule_host")
+    if remote_environment():
+        raise ValueError("local_rule_session_required")
+    if args.operation in ("apply", "remove", "rollback"):
+        if not args.confirm or not args.plan_digest:
+            raise ValueError("preview_and_confirm_rules_first")
+        if not WEB:
+            raise ValueError("original_source_required")
+        verify_binding(args.host, {}, source=args.source, trust_root=args.trust_root)
+        # Removal and rollback restore only the original or previous local block.
+        # Keep the pinned identity check above even when the publisher is offline.
+        if ROOT_PEM and args.operation == "apply":
+            with updates.update_lock(update_home(args.host) / "check.lock"):
+                trusted_candidate(args.host, {})
+    return daily_rules.manage_rules(
+        args.host,
+        args.operation,
+        origin=WEB,
+        resource=URL,
+        publisher=ROOT_PEM,
+        plan_digest=args.plan_digest,
+        confirm=args.confirm,
+        adopt=args.adopt,
+    )
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
         "action",
         choices=(
             "detect",
+            "rules",
             "settings",
             "check",
             "background",
@@ -1813,7 +1898,17 @@ def main():
             "hook",
         ),
     )
-    parser.add_argument("--host", choices=EXPORT)
+    parser.add_argument(
+        "--host",
+        action="append",
+        choices=sorted(set(EXPORT) | set(daily_rules.DAILY_HOSTS)),
+    )
+    parser.add_argument(
+        "--operation", choices=("preview", "status", "apply", "remove", "rollback")
+    )
+    parser.add_argument("--plan-digest")
+    parser.add_argument("--confirm", action="store_true")
+    parser.add_argument("--adopt", action="store_true")
     parser.add_argument("--policy", choices=("auto", "remind"))
     parser.add_argument("--trust-root")
     parser.add_argument("--source")
@@ -1833,12 +1928,29 @@ def main():
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--before", metavar="COMMIT")
     a = parser.parse_args()
+    if a.host and len(a.host) != 1:
+        parser.error("specify only the current --host")
+    a.host = a.host[0] if a.host else None
+    if a.action == "rules":
+        if a.path or a.output or a.policy or a.approve_changes or a.event or a.before:
+            parser.error("rules accepts only a fixed client target")
+        a.operation = a.operation or "preview"
+    elif (
+        a.operation
+        or a.plan_digest
+        or a.confirm
+        or a.adopt
+        or (a.host and a.host not in EXPORT)
+    ):
+        parser.error("invalid option for this action")
     if a.automatic and a.action != "update":
         parser.error("--automatic requires update")
     if a.new_connection and a.action != "login":
         parser.error("--new-connection is only available for login")
     try:
-        if a.action == "hook":
+        if a.action == "rules":
+            result = manual_rules(a)
+        elif a.action == "hook":
             if a.host not in NATIVE:
                 raise ValueError("invalid_hook_host")
             data = json.load(sys.stdin)

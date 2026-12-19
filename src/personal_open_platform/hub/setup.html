@@ -21,49 +21,48 @@
 </header>
 <main>
   <section class="welcome">
-    <small>AGENT SETUP　/　v{{version}}</small>
     <p>{{ '请核对自部署实例的 MCP 地址' if zh else 'Check your instance’s MCP URL' }} <code>{{resource}}</code></p>
+    <small>{{ '服务' if zh else 'SERVER' }} {{product}}　/　{{ '安装包' if zh else 'PACKAGE' }} {{version}}　/　{{ '规则' if zh else 'RULES' }} {{rules_version}}</small>
     {% if zh %}
     <h1>换个 Agent，接着做。</h1>
-    <p>把这段话发给新 Agent。确认连接后，它就能使用你在 Console 开放的项目、个人记忆和服务。首次使用请先<a href="/">登录或凭邀请注册</a>。</p>
+    <p>把下面这句话发给当前 Agent。首次安装、换端和更新都用这一句。已有配置会保留，登录和授权由你确认。首次使用请先<a href="/">登录或凭邀请注册</a>。</p>
     {% else %}
-    <h1>Connect your agent</h1>
-    <p>New to OpenAlong? <a href="/">Sign in or register with an invitation</a> first. Send the prompt below to your agent. Once you confirm the connection, it can use the projects, memories and services you share in the Console.</p>
+    <h1>Pick up where you left off.</h1>
+    <p>Send the same prompt to your current agent for setup, updates or moving to a new client. Keep existing settings and confirm access yourself. New here? <a href="/">Sign in or register with an invitation.</a></p>
     {% endif %}
   </section>
   <section class="prompt-card" aria-label="{{ '安装提示词' if zh else 'Setup prompt' }}">
     <p id="prompt">{{prompt}}</p>
     <div class="tools">
-      <button type="button" data-copy="prompt">{{ '复制给 Agent' if zh else 'Copy prompt' }}</button>
+      <button type="button" data-copy="prompt">{{ '复制安装提示词' if zh else 'Copy setup prompt' }}</button>
       <a href="{{ '/install.md' if zh else '/install.en.md' }}">{{ '查看安装说明' if zh else 'Read the setup guide' }} ↗</a>
     </div>
   </section>
-  <section class="prompt-card" aria-labelledby="upgrade-heading">
-    <h3 id="upgrade-heading">{{ '升级本地插件' if zh else 'Update the local plugin' }}</h3>
-    <p id="upgrade">{{upgrade}}</p>
-    <div class="tools">
-      <button type="button" class="secondary" data-copy="upgrade">{{ '复制给 Agent' if zh else 'Copy prompt' }}</button>
-    </div>
-  </section>
   <p role="status" id="copied"></p>
+  {% if not supported %}
+  <p class="notice">{{ '分发包与当前规则说明不匹配。请保留原配置，等待兼容包或手动导入规则。' if zh else 'This package does not match the rule guide. Keep your settings. Wait for a compatible package or import rules manually.' }}</p>
+  {% endif %}
   <section class="choices">
-    <h2>{{ '选择你的客户端' if zh else 'Choose your client' }}</h2>
-    <p>{{ '先检查当前设备和安装方式。客户端可能要求你信任插件、重新加载或确认本机文件访问。' if zh else 'Check the setup steps for this device. Your client may ask you to trust a plugin, reload or allow access to local files.' }}</p>
+    <h2>{{ '需要手动操作？' if zh else 'Need manual steps?' }}</h2>
+    <p>{{ '只在当前客户端查看帮助。更改常驻指令前先核对内容，你也可以只连接。完成后，重发原提示词继续检查。' if zh else 'Use the guide for your current client. Review persistent instructions or connect without them. Send the original prompt again to resume.' }}</p>
     <div class="targets">
-      <label for="host">{{ '客户端' if zh else 'Client' }}</label>
-      <select id="host">
-        {% for k,name in clients.items() %}<option value="{{k}}">{{name}}</option>{% endfor %}
+      <label for="host">{{ '手动帮助' if zh else 'Client guide' }}</label>
+      <select id="host" aria-controls="help">
+        <option value="">{{ '查看各端步骤' if zh else 'Choose a guide' }}</option>
+        {% for k,item in daily.items() %}<option value="{{k}}">{{item[0]}}</option>{% endfor %}
+        {% for k,name in clients.items() if k not in native %}<option value="{{k}}">{{name}}</option>{% endfor %}
         <option value="doubao">{{ '豆包工作' if zh else 'Doubao Work' }}</option>
         {% for k,item in other_clients.items() %}<option value="{{k}}">{{item[0]}}</option>{% endfor %}
         <option value="other">{{ '其他 Agent' if zh else 'Other agent' }}</option>
       </select>
     </div>
     <div id="help">
-      {% for k,name in clients.items() %}
-      <section data-host="{{k}}" {% if k!='codex' %}hidden{% endif %}>
-        {% if k in ('codex','claude') %}
-        <h3>{{name}} · {{ '本地插件' if zh else 'Local plugin' }}</h3>
-        <p>{{ '安装时会保留已有的 OpenAlong 连接。首次使用本地桥接登录时，需要 macOS 钥匙串和系统浏览器。' if zh else 'Setup keeps your existing OpenAlong connection. Signing in through the local bridge for the first time requires macOS Keychain and your default browser.' }}</p>
+      {% for k,(name,intro,fields) in daily.items() %}
+      <section data-host="{{k}}" hidden>
+        <h3>{{name}}</h3>
+        <p>{{intro}}</p>
+        {% if k in native %}
+        <p>{{ '保留现有连接。仅在本地桥接缺少有效登录时，才需使用 macOS 钥匙串和系统浏览器。' if zh else 'Keep existing connections. Use macOS Keychain and the system browser only when the local bridge needs a login.' }}</p>
         {% if k=='codex' %}
         {% if zh %}
         <p><strong>安装后，请在 Codex 中信任 Hooks。</strong> 桌面 App 直接点输入框旁的 <strong>Review hooks</strong>，或打开 <strong>设置 → Hooks</strong>。使用 Codex CLI 时，在交互会话中输入 <code>/hooks</code>。</p>
@@ -84,22 +83,39 @@
         {% else %}
         <p>To recover missing Git records, open <a href="/console/projects">Project history in the Console</a>. Check that automatic recording is on, the repository is linked to the project and the agent can add records. Your client may still block a write, so check for a receipt.</p>
         {% endif %}
-        <details><summary>{{ '使用 CLI 安装' if zh else 'Install from the command line' }}</summary>
-          <p>{{ '在 macOS 终端运行。需要 Python 3.11 或以上版本、curl 和 shasum。命令会下载到新目录并核对校验值。' if zh else 'Run this command in Terminal on macOS with Python 3.11 or later, curl and shasum. It downloads the files into a new directory and verifies their checksums.' }}</p>
-          <pre id="cmd-{{k}}">{{command}} &amp;&amp;
-"$openalong_python" -I openalong.py install --host {{k}}</pre>
-          <button type="button" class="secondary" data-copy="cmd-{{k}}">{{ '复制 CLI 命令' if zh else 'Copy command' }}</button>
-          {% if zh %}
-          <p>在同一终端和目录中运行 <code>"$openalong_python" -I openalong.py doctor --host {{k}}</code>。已有连接先验证读取。仅本机桥接没有登录或已失效时运行 <code>"$openalong_python" -I openalong.py login --host {{k}}</code>。回到客户端启用插件后，请它读取一个已开放的项目。</p>
-          {% else %}
-          <p>In the same terminal and directory, run <code>"$openalong_python" -I openalong.py doctor --host {{k}}</code>. Test read access first if you already have a connection. Only run <code>"$openalong_python" -I openalong.py login --host {{k}}</code> if the local bridge needs a new sign-in. Enable the plugin in your client and ask the agent to read a project you’ve shared.</p>
-          {% endif %}
-        </details>
         {% else %}
+        <p>{{ '在设置中添加或复用 OpenAlong 远程 MCP，标识为 openalong。保留网址末尾的斜线。只在受信任的凭据输入框登录或填写本端 MCP Key，不发到聊天中。此端不安装本地插件，也没有 Git 补漏。' if zh else 'Add or reuse the OpenAlong remote MCP in settings with ID openalong. Keep the trailing slash. Sign in or enter this connection’s MCP Key only in trusted credential fields, never in chat. This client has no local plugin or Git recovery.' }}</p>
+        {% endif %}
+        {% if k in local and supported %}
+        <details><summary>{{ '用 macOS 安装器检查当前端' if zh else 'Check this client on macOS' }}</summary>
+          <p>{{ '需要 Python 3.11 或更高版本、curl 和 shasum。先独立核对原站与发布者指纹。命令仅下载、校验并查看帮助。失败时停止。' if zh else 'Requires Python 3.11 or later, curl and shasum. Verify the original site and publisher fingerprint independently. This command only downloads, verifies and displays help. Stop on failure.' }}</p>
+          <pre id="cmd-{{k}}">{{command}}</pre>
+          <button type="button" class="secondary" data-copy="cmd-{{k}}">{{ '复制核对命令' if zh else 'Copy verification command' }}</button>
+          {% if k in native %}
+          <p>{{ '先检查已有插件。首次安装用 install，升级用 update，已有远程连接可只补规则。' if zh else 'Check for an existing plugin first. Use install for a new plugin or update for an existing one. Remote connections can add just the rules.' }}</p>
+          <pre>"$openalong_python" -I openalong.py doctor --host {{k}}</pre>
+          {% endif %}
+          <p>{{ '确认帮助列出 rules 后再预览。预览不会改动个人指令。' if zh else 'Check that the help lists rules, then preview. The preview leaves your settings unchanged.' }}</p>
+          <pre>"$openalong_python" -I openalong.py rules --host {{k}}</pre>
+          <p><a href="{{ '/install.md' if zh else '/install.en.md' }}">{{ '核对后续命令和确认步骤' if zh else 'Review commands and consent steps' }} ↗</a></p>
+        </details>
+        {% endif %}
+        <details><summary>{{ '查看手动配置内容' if zh else 'View manual setup fields' }}</summary>
+          <p>{{ '以下是网页提供的纯文本，插件签名不涵盖这些字段。先对照已有内容，不要覆盖个人编辑。当前端无法保留规则时，只连接并按需点名使用。' if zh else 'These are plain text fields from the site, outside the plugin signature. The shared rules are in Chinese. Review existing content and keep personal edits. If the client cannot persist rules, connect and request access explicitly.' }}</p>
+          {% for title,content in fields.items() %}
+          <h4>{{title}}</h4>
+          <pre id="field-{{k}}-{{loop.index}}">{{content}}</pre>
+          <button type="button" class="secondary" data-copy="field-{{k}}-{{loop.index}}">{{ '复制' if zh else 'Copy' }} {{title}}</button>
+          {% endfor %}
+        </details>
+        <p>{{ '新会话可只读核对已开放项目或相关偏好。能连接不代表已加载规则，自动记录需另验。' if zh else 'Check a shared project or relevant preference in a fresh session. Verify rule loading and automatic recording separately.' }}</p>
+      </section>
+      {% endfor %}
+      {% for k,name in clients.items() if k not in native %}
+      <section data-host="{{k}}" hidden>
         <h3>{{name}} · {{ '手动导入待验证' if zh else 'Manual import unverified' }}</h3>
         <p>{{ '先检查当前版本是否有本地插件导入入口。此包供兼容性验证，尚未确认导入、授权与首次调用能在你的版本中完成。' if zh else 'Check whether your version supports local plugin imports. This package is for compatibility testing. Import, authorization and the first tool call remain unverified on your version.' }}</p>
         <a href="/downloads/openalong-{{k}}.zip">{{ '下载' if zh else 'Download' }} {{name}} {{ '测试包' if zh else 'test package' }} ↓</a>
-        {% endif %}
       </section>
       {% endfor %}
       <section data-host="doubao" hidden>
@@ -122,6 +138,7 @@
       </section>
     </div>
   </section>
+  <p><a href="/console">{{ '账号读写设置' if zh else 'Account permissions' }}</a> · {{ '主动记录项目和自动保存偏好分别设置，影响所有有效连接。' if zh else 'Project recording and preference saving are separate choices that apply to all active connections.' }}</p>
   <p class="release-source">{{source}}{% if not trust %}{{ '未建立签名信任，仅支持手动安装。' if zh else 'No signing trust established. Manual installation only.' }}{% endif %}</p>
   <noscript>{{ '请选择上方文字手动复制，或打开安装说明查看各端步骤。' if zh else 'Copy the text above manually or open the setup guide for client instructions.' }}</noscript>
   <footer>{% if zh %}权限由你在 <a href="/console">Console</a> 统一管理。需要停止某个 Agent 的访问时，请断开它的连接。{% else %}Manage permissions in the <a href="/console">Console</a>. Disconnect an agent to revoke its access.{% endif %}</footer>

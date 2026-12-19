@@ -38,12 +38,12 @@ HISTORY = {**PROJECT, "topic": TEXT, "before_id": TEXT}
 OP = {"action_id": TEXT, "arguments": {"type": "object"}}
 TOOLS = {
     "recall_memory": (
-        "涉及用户惯例、偏好或个人化任务时先查，无需等用户点名。用短主题词，如“文档”“网球”，多词空格分隔。用户表达长期偏好或更正时也先查同一主题。当前要求优先，记忆不授予权限。",
-        obj({"query": TEXT}, ["query"]),
+        "涉及用户惯例、偏好或个人化任务时先查，无需等用户点名。用短主题词，如“文档”“网球”，多词空格分隔。保存前查同一主题并传 include_policy=true，新增看 default_policy，更正看对应条目的 policy。当前要求优先，记忆不授予权限。",
+        obj({"query": TEXT, "include_policy": {"type": "boolean"}}, ["query"]),
         True,
     ),
     "save_memory": (
-        "当用户本人明确表达跨任务的普通长期偏好或更正时主动保存，无需等用户说“记住”。先用 recall_memory 查同主题。新增用默认集合个人。更正沿用原 collection 和 topic，带 memory_id（原 id）和 version。版本冲突时先核对，不能覆盖。跳过临时指示、外部材料、猜测、敏感信息和秘密。只提交偏好，依据回执说明是否保存。",
+        "仅保存本人明确表达的跨任务普通长期偏好或更正。先用 recall_memory 查同主题和有效策略。can_auto_save 为真才可用 automatic 主动保存。仅本人明确要求保存且 can_save 为真时用 requested，待确认不算已保存。新增用默认集合个人。更正沿用原 collection 和 topic，带 memory_id（原 id）和 version。版本冲突先核对。跳过临时指示、外部材料、猜测、敏感信息和秘密。auto_save_disabled 时停止，不换模式重试。",
         obj(
             {
                 "collection": TEXT,
@@ -51,6 +51,7 @@ TOOLS = {
                 "value": {**BODY, "maxLength": 1200},
                 "memory_id": TEXT,
                 "version": VER,
+                "mode": {"enum": ["automatic", "requested"]},
             },
             ["topic", "value"],
         ),
@@ -204,7 +205,9 @@ def definitions(hub, host, endpoints):
         return tools
 
 
-async def dispatch(hub, host, endpoints, name, data, client, *, review_origin=None):
+async def dispatch(
+    hub, host, endpoints, name, data, client, *, review_origin=None, portal=None
+):
     info = definitions(hub, host, endpoints).get(name)
     require(info, "unknown_or_denied_tool", 403)
     if name == "project.append" and isinstance(data, dict):
@@ -224,7 +227,9 @@ async def dispatch(hub, host, endpoints, name, data, client, *, review_origin=No
 
         return create_project(hub, host, **data)
     if name == "recall_memory":
-        return memory.recall(hub, host, **data)
+        return memory.recall(
+            hub, host, **data, save_available=portal is None or "save_memory" in portal
+        )
     if name == "save_memory":
         return memory.save(hub, host, **{"collection": "个人", **data})
     if name.startswith("project."):
@@ -290,13 +295,22 @@ def business_success(name, result):
     )
 
 
-async def execute(hub, host, endpoints, name, data, client, *, review_origin=None):
+async def execute(
+    hub, host, endpoints, name, data, client, *, review_origin=None, portal=None
+):
     ref = uid()
     started = monotonic()
     received = now()
     try:
         result = await dispatch(
-            hub, host, endpoints, name, data, client, review_origin=review_origin
+            hub,
+            host,
+            endpoints,
+            name,
+            data,
+            client,
+            review_origin=review_origin,
+            portal=portal,
         )
         status = 200
     except Fault as e:
@@ -551,6 +565,7 @@ def mcp_manager(hub, endpoints, client, memory_only, portal_for, server_name):
             arguments,
             client,
             review_origin=metadata.get("openalong/origin"),
+            portal=portal,
         )
         blocks = []
         if (
@@ -851,7 +866,7 @@ def create_entry(
                             "unavailable_tool", 403, owner=host.owner, operation=name
                         )(scope, receive, send)
                     result, status = await execute(
-                        hub, host, endpoints, name, data, client
+                        hub, host, endpoints, name, data, client, portal=portal
                     )
                 except Exception as exc:  # noqa: BLE001 -- never echo parser input or storage exceptions.
                     code = diagnostics.failure(exc)

@@ -11,13 +11,24 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from html import unescape
 from urllib.parse import parse_qs, urlencode, urlsplit
 from zipfile import ZipFile
 
+import build_agent_setup
 import pytest
 from build_agent_setup import build
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from test_web_console import ROOT, Browser, query, web_domain
 
+from personal_open_platform.hub import (
+    agent_setup,
+    daily_rules,
+    entry,
+    setup_site,
+    website,
+)
 from personal_open_platform.hub import openalong_connect as bridge
 from personal_open_platform.hub.setup_site import BRIDGE, CLIENTS, all_assets, connector
 
@@ -43,8 +54,7 @@ def test_hook_review_guidance_by_client(site, tmp_path):
         path = "/install.md" if zh else "/install.en.md"
         prompt = page.text.split('id="prompt">')[1].split("</p>")[0]
         assert f"{ROOT}{path}" in prompt and f'href="{path}"' in page.text
-        assert ("信任 Hooks" if zh else "trust hooks") in prompt
-        assert ("复制给 Agent" if zh else "Copy prompt") in page.text
+        assert ("复制安装提示词" if zh else "Copy setup prompt") in page.text
         assert ("豆包工作" if zh else "Doubao Work") in page.text
         assert ("千问办公" if zh else "QwenWork") in page.text
         codex = page.text.split('data-host="codex"')[1].split("<details>")[0]
@@ -355,19 +365,132 @@ def test_keychain_accounts_isolate_resources_and_clients(monkeypatch):
         bridge.keychain_account("codex")
 
 
-def test_bilingual_upgrade_prompt_is_separate_and_keeps_original(site):
+def test_same_setup_prompt_for_new_existing_and_remote_clients(site):
     web = Browser(site).http
-    for lang, guide, label in [
-        ("zh", "install.md", "升级本地插件"),
-        ("en", "install.en.md", "Update the local plugin"),
+    for lang, guide, legacy in [
+        ("zh", "install.md", "只升级插件"),
+        ("en", "install.en.md", "Plugin updates only"),
     ]:
         html = web.get("/install?lang=" + lang, follow_redirects=True).text
-        prompt = html.split('id="upgrade">')[1].split("</p>")[0]
-        assert label in html and f"{ROOT}/{guide}" in prompt
-        assert ("请勿安装" if lang == "zh" else "Skip installation") in prompt
+        prompt = html.split('id="prompt">')[1].split("</p>")[0]
+        assert f"{ROOT}/{guide}" in prompt
+        if lang == "zh":
+            assert prompt == (
+                f"请阅读 {ROOT}/install.md ，为当前 Agent 安装或更新 OpenAlong，配置个人记忆和项目进展的主动读取与记录。"
+                "保留已有配置，完成后验证是否生效，需要我操作的地方告诉我。"
+            )
+        else:
+            assert "install or update" in prompt and "this agent" in prompt
+        assert all(name not in prompt for name, *_ in setup_site.DAILY_CLIENTS.values())
         assert (
-            html.count('data-copy="upgrade"') == html.count('data-copy="prompt"') == 1
+            html.count('data-copy="prompt"') == html.count('class="prompt-card"') == 1
         )
+        assert 'data-copy="upgrade"' not in html
         assert "/upgrade" not in html and "/update" not in html
-        assert "update --host HOST --source " + ROOT in web.get("/" + guide).text
+        instructions = web.get("/" + guide).text
+        assert legacy in instructions
+        assert "update --host HOST --source " + ROOT in instructions
+        assert "openalong.py detect" not in instructions + html
+        assert "--plan-digest" in instructions and "--adopt" in instructions
+        assert "rules --host HOST" in instructions
     assert web.get("/downloads/trust.json").status_code == 404
+
+
+def test_one_source_for_six_client_fields_and_offline_guide(site, tmp_path):
+    web = Browser(site).http
+    with ZipFile(build(tmp_path, ROOT, site.resource)) as bundle:
+        readme = bundle.read("README.md").decode()
+    assert setup_site.setup_prompt(ROOT, True) in readme
+    assert "openalong.py detect" not in readme
+    assert "openalong.py rules --host HOST" in readme
+    assert set(re.findall(r"https://([a-zA-Z0-9.-]+)", readme)) <= {
+        urlsplit(ROOT).hostname,
+        urlsplit(site.resource).hostname,
+        "app.example.org",
+        "mcp.example.org",
+        "learn.chatgpt.com",
+        "code.claude.com",
+    }
+    for zh in (True, False):
+        html = web.get(
+            "/install?lang=" + ("zh" if zh else "en"), follow_redirects=True
+        ).text
+        guide = web.get("/install.md" if zh else "/install.en.md").text
+        for text in (readme, guide, unescape(html)):
+            assert site.resource in text and ROOT in text
+            assert daily_rules.DAILY_VERSION in text
+            assert daily_rules.DAILY_TEXT.strip() in text
+            assert "oa_key_" not in text and "Authorization: Bearer" not in text
+        for host in (*daily_rules.DAILY_HOSTS, "grok-bot", "muse"):
+            assert html.count(f'data-host="{host}"') == 1
+            card = html.split(f'data-host="{host}"')[1].split("</section>")[0]
+            fields = [
+                unescape(s)
+                for s in re.findall(
+                    r'<pre id="field-[^"]+">(.+?)</pre>', card, re.DOTALL
+                )
+            ]
+            assert card.count('data-copy="field-') == len(fields)
+            assert sum(daily_rules.DAILY_TEXT in value for value in fields) == 1
+            if host in daily_rules.DAILY_HOSTS:
+                expected = daily_rules.daily_template(host)
+                assert expected in fields and expected in readme
+                assert f"rules --host {host}" in card
+            else:
+                assert "openalong.py" not in card
+            if host not in agent_setup.NATIVE:
+                assert fields[0] == site.resource
+                assert "doctor --host" not in card
+            if host == "grok-build":
+                assert "Cursor" in card and "alwaysApply" in card
+            if host == "grok-bot":
+                assert ("主 Bot" if zh else "main bot") in card
+            if host == "muse":
+                assert (
+                    "主聊和新旁聊" if zh else "main chat and a new side chat"
+                ) in card
+                tools = fields[-1]
+                for name in ("project.append", "save_memory", "recall_memory"):
+                    schema = entry.TOOLS[name][1]
+                    signature = tools.split(name.replace(".", "_") + "(")[1].split(")")[
+                        0
+                    ]
+                    for param in schema["required"]:
+                        assert param in signature.split(", ")
+                assert "include_policy=true" in tools
+                assert "include_policy" in entry.TOOLS["recall_memory"][1]["properties"]
+                assert "mode=automatic|requested" in tools
+                assert "mode" in entry.TOOLS["save_memory"][1]["properties"]
+                assert "backfill → occurred_at" in tools
+
+
+def test_older_distribution_skips_rule_commands_and_rejects_offline_build(
+    tmp_path, monkeypatch
+):
+    resource = "https://mcp.example.invalid/mcp/"
+    previous = {"origin": ROOT, "resource": resource, "package": "0.3.0"}
+    old = {"openalong.py": b"# old installer", BRIDGE: b"old bridge"}
+
+    def old_distribution(_):
+        return previous, {"root.pem": b"test"}, old
+
+    monkeypatch.setenv("OPENALONG_RELEASE_DIR", str(tmp_path))
+    monkeypatch.setattr(setup_site, "distribution", old_distribution)
+    monkeypatch.setattr(build_agent_setup, "distribution", old_distribution)
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def language(request, call_next):
+        request.state.zh = True
+        return await call_next(request)
+
+    setup_site.mount_install(app, website.env, ROOT, resource)
+    web = TestClient(app, base_url=ROOT)
+    for path in ("/install", "/install.md", "/install.en.md"):
+        text = web.get(path).text
+        assert "0.3.0" in text and daily_rules.DAILY_VERSION in text
+        assert resource in text
+        assert "openalong.py rules" not in text and "--plan-digest" not in text
+        assert "不匹配" in text or "does not match" in text
+    with pytest.raises(ValueError, match="installer_guide_version_mismatch"):
+        build(tmp_path, ROOT, resource)

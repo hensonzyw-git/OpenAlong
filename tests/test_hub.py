@@ -44,6 +44,46 @@ def rpc(c, token, name, args, path="/mcp/"):
     return reply.json()["result"]["structuredContent"]
 
 
+def test_read_only_portal_never_advertises_memory_writes(hub):
+    host, token = new(hub)
+    hub.grant(OWNER, host.id, "collection", "个人", FULL)
+    memory.save(hub, host, "个人", "阅读习惯", "先列出取舍")
+    query = {"query": "阅读习惯", "include_policy": True}
+    with TestClient(create_entry(hub, read_only=True), base_url=BASE) as c:
+        for reply in (
+            rpc(c, token, "recall_memory", query),
+            c.post("/tools/recall_memory", json=query, headers=auth(token)).json(),
+        ):
+            assert (
+                reply["default_policy"]
+                == reply["matches"][0]["policy"]
+                == {
+                    "can_save": False,
+                    "can_auto_save": False,
+                }
+            )
+
+
+def test_memory_policy_input_validation_for_json_and_python(hub):
+    host, token = new(hub)
+    hub.grant(OWNER, host.id, "collection", "个人", FULL)
+    args = {"topic": "阅读习惯", "value": "先列出取舍"}
+    with TestClient(create_entry(hub, daily=True), base_url=BASE) as c:
+        for mode in ("auto", "", "confirmed", None, True):
+            result = c.post(
+                "/tools/save_memory", json={**args, "mode": mode}, headers=auth(token)
+            )
+            assert (
+                result.status_code == 400
+                and result.json()["error"] == "invalid_arguments"
+            )
+            with pytest.raises(Fault, match="invalid_input"):
+                memory.save(hub, host, "个人", **args, mode=mode)
+    with pytest.raises(Fault, match="invalid_input"):
+        memory.recall(hub, host, args["topic"], include_policy="yes")
+    assert memory.recall(hub, host, args["topic"]) == {"matches": []}
+
+
 @pytest.mark.parametrize("daily", [False, True])
 def test_muse_chatgpt_path(hub, tmp_path, daily):
     a, ta = new(hub)

@@ -108,7 +108,7 @@ bearer_token_env_var = "OPENALONG_CODEX_TOKEN"
 | 本机个人使用 | 本页的 `openalong` 命令，单所有者控制台和独立客户端凭据 |
 | Linux 服务器个人使用 | [常驻进程、SSH、备份、恢复和升级](docs/server.md) |
 | 邀请注册、多用户 Web Console、OAuth | [高级部署](docs/multi-user.md)，需 HTTPS、Logto 和 PostgreSQL |
-| 从多用户网站安装插件与项目 Hooks | [安装与迁入](docs/openalong-agent-install.md)，按实例生成下载包 |
+| 用同一条提示词在当前客户端安装或更新 | [安装与迁入](docs/openalong-agent-install.md)，支持六种客户端，常驻规则须由本人确认 |
 
 个人模式默认只监听回环地址，不启用外部模型分析。记忆和项目历史由服务器按账号加密保存，运行时在内存中解密查询。`hub.sqlite3` 是加密容器，备份与恢复请使用[维护命令](docs/server.md#备份和恢复个人实例)。请保护运行主机、外置密钥和下载的明文导出。授予 Agent 读取权限后，客户端可能将读取结果发送到它使用的模型服务。
 

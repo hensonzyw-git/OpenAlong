@@ -286,6 +286,7 @@ def test_hook_checks_console_and_matches_server_receipts(domain):
 def test_local_git_hook_to_mcp_to_other_client(domain, tmp_path, monkeypatch):
     """Real temporary Git and Hook, two independent keys. Client events are simulated."""
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(agent_setup, "URL", domain.resource)
     d = domain
     me = Browser(d).login("handoff", d.admin.invite())
     a = connect(d, me, "codex")

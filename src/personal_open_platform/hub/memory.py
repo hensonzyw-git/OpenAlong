@@ -138,23 +138,41 @@ def public(row):
     }
 
 
-def recall(hub, host, query):
+def recall(hub, host, query, *, include_policy=False, save_available=True):
+    require(isinstance(include_policy, bool), "invalid_input", 400)
     query = normal(clean(query, 160))
     words = query.split()
     with hub.db() as db:
         active(db, host)
         require(host.audience == "hub")
-        if getattr(hub.continuous, "multi", False):
+        multi = getattr(hub.continuous, "multi", False)
+        enabled = None
+        if multi:
             from .accounts import effective as effective_tools
 
             enabled = effective_tools(db, host)
             require(enabled is None or "recall_memory" in enabled)
+
+        def policy(grant):
+            # The legacy personal portal requires auto even for a requested save.
+            writer = (enabled is None or "save_memory" in enabled) and (
+                host.scopes is None or "memory.write" in host.scopes
+            )
+            save = (
+                save_available
+                and writer
+                and "update" in grant
+                and (multi or "auto" in grant)
+            )
+            return {"can_save": save, "can_auto_save": save and "auto" in grant}
+
         groups = {}
         for row in db.execute(
             "SELECT * FROM memories WHERE owner=? ORDER BY changed DESC,id",
             (host.owner,),
         ):
-            if "read" not in rights(db, host, row):
+            access = rights(db, host, row)
+            if "read" not in access:
                 continue
             rel = details(db, row["id"])
             scene = normal(rel["scene"])
@@ -179,6 +197,8 @@ def recall(hub, host, query):
                 row["changed"],
             )
             item = public(row)
+            if include_policy:
+                item["policy"] = policy(access)
             item["source"] = (
                 "owner"
                 if row["source"] == "owner"
@@ -205,7 +225,12 @@ def recall(hub, host, query):
             else:
                 results.extend(x for x in group if not x[0])
         results.sort(key=lambda x: x[1], reverse=True)
-        return {"matches": [item for _, _, item in results[:5]]}
+        response = {"matches": [item for _, _, item in results[:5]]}
+        if include_policy:
+            response["default_policy"] = policy(
+                permissions(db, host, "collection", "个人")
+            )
+        return response
 
 
 def _dismiss(db, mid):
@@ -355,10 +380,35 @@ def _similar(db, host, collection, topic, value, *, auto):
     return False
 
 
-def save(hub, host, collection, topic, value, *, memory_id=None, version=None):
+_LEGACY_SAVE = object()
+
+
+def save(
+    hub,
+    host,
+    collection,
+    topic,
+    value,
+    *,
+    memory_id=None,
+    version=None,
+    mode=_LEGACY_SAVE,
+):
+    require(
+        mode is _LEGACY_SAVE or mode in ("automatic", "requested"), "invalid_input", 400
+    )
     with hub.db(True) as db:
         result = _save(
-            db, hub, host, collection, topic, value, memory_id, version, False
+            db,
+            hub,
+            host,
+            collection,
+            topic,
+            value,
+            memory_id,
+            version,
+            False,
+            automatic=mode == "automatic",
         )
     # Commit an eligible owner-only candidate before reporting the failed save.
     if isinstance(result, Fault):
@@ -366,7 +416,19 @@ def save(hub, host, collection, topic, value, *, memory_id=None, version=None):
     return result
 
 
-def _save(db, hub, host, collection, topic, value, memory_id, version, confirmed):
+def _save(
+    db,
+    hub,
+    host,
+    collection,
+    topic,
+    value,
+    memory_id,
+    version,
+    confirmed,
+    *,
+    automatic=False,
+):
     active(db, host)
     require(host.audience == "hub")
     multi = getattr(hub.continuous, "multi", False)
@@ -395,6 +457,8 @@ def _save(db, hub, host, collection, topic, value, memory_id, version, confirmed
         require(version is None, "invalid_input", 400)
         grant = permissions(db, host, "collection", collection)
         require("update" in grant)
+        if automatic:
+            require("auto" in grant, "auto_save_disabled", 409)
         require(multi or "auto" in grant, "owner_confirmation_required", 409)
         if old:
             grant &= rights(db, host, old)
@@ -406,6 +470,9 @@ def _save(db, hub, host, collection, topic, value, memory_id, version, confirmed
         )
     require("update" in grant)
     auto = "auto" in grant
+    if automatic:
+        # Recheck inside this transaction, before creating any pending data.
+        require(auto, "auto_save_disabled", 409)
     require(multi or auto, "owner_confirmation_required", 409)
     if old:
         if old["value"] == value:

@@ -11,7 +11,8 @@ from fastapi import Request
 from fastapi.responses import HTMLResponse, Response
 
 from . import agent_setup, plugin_update
-from .release_info import distribution
+from .daily_rules import DAILY_HOSTS, DAILY_TEXT, DAILY_VERSION, daily_template
+from .release_info import PRODUCT_VERSION, distribution
 
 ROOT = Path(__file__).parent
 CLIENTS = {
@@ -22,13 +23,8 @@ CLIENTS = {
 }
 BRIDGE = "openalong_connect.pyz"
 OTHER_CLIENTS = {
-    "antigravity": (
-        "Antigravity",
-        "在插件管理中核对私有来源和信任要求。已有 OpenAlong 连接可先查项目。本版 CLI 不会改写该端配置。",
-        "Check which private sources you can trust in the plugin manager. If you already have an OpenAlong connection, try reading a project. This CLI leaves your Antigravity settings untouched.",
-    ),
     "cursor": (
-        "Cursor / Grok Build",
+        "Cursor",
         "先在目标工作区检查 MCP 与组织策略。已配置的连接可先验证项目读取，本版没有该端的自动安装器。",
         "Check MCP settings and organization policies in your workspace. If a connection exists, try reading a project. Automatic installation is unavailable for these clients.",
     ),
@@ -51,11 +47,6 @@ OTHER_CLIENTS = {
         "Claude / Cowork",
         "请先核对你所在组织是否允许自定义连接器和插件。Claude Code 的安装命令仅供终端版使用。",
         "Check whether your organization allows custom connectors and plugins. The Claude Code installation commands apply only to the terminal client.",
-    ),
-    "muse": (
-        "Meta Muse",
-        "核对自定义连接器入口和当前账号的连接状态。此端没有可用的本机安装命令。",
-        "Check the custom connector settings and your account’s connection status. There is no local installation command for this client.",
     ),
     "gemini": (
         "Gemini 应用",
@@ -137,106 +128,267 @@ def commands(origin, artifacts, *, zh=True):
             "workdir=$(mktemp -d)",
             'cd "$workdir"',
             *download,
-            '"$openalong_python" -I openalong.py detect',
+            '"$openalong_python" -I openalong.py --help',
         ]
     )
 
 
-def instructions(origin, command, version, source):
-    return f"""# 安装 OpenAlong · {version}
+def setup_prompt(origin, zh):
+    if zh:
+        return (
+            f"请阅读 {origin}/install.md ，为当前 Agent 安装或更新 OpenAlong，配置个人记忆和项目进展的主动读取与记录。"
+            "保留已有配置，完成后验证是否生效，需要我操作的地方告诉我。"
+        )
+    return (
+        f"Read {origin}/install.en.md and install or update OpenAlong for this agent. "
+        "Set up proactive use and recording of my personal preferences and project progress. "
+        "Keep my existing settings, verify what works and tell me what I need to do."
+    )
 
-仅在用户指定的当前客户端安装。先检查已有 openalong 连接和冲突。不要索取密码、令牌或把凭据粘贴到对话。不要改其他客户端，也不要更改安全默认值。项目、记忆和服务的范围由账号所有人在 Console 统一管理。
 
-## 下载与核对
+# These are field values for manual setup, never an executable or a signed plugin.
+# Keep their content independent of the requesting account and its permissions.
+DAILY_CLIENTS = {
+    "codex": (
+        "Codex",
+        "用户级 AGENTS.md 的独立日用段。保留其他指令及已有 MCP。",
+        "A separate section in your user AGENTS.md. Keep other instructions and your existing MCP connection.",
+    ),
+    "claude": (
+        "Claude Code",
+        "用户级 CLAUDE.md 的独立日用段。保留其他指令及已有 MCP。",
+        "A separate section in your user CLAUDE.md. Keep other instructions and your existing MCP connection.",
+    ),
+    "antigravity": (
+        "Antigravity",
+        "在 MCP 设置中复用或添加连接。在用户规则中使用 always_on，保留逐次许可。规则位置为 ~/.gemini/config/rules/openalong-daily.md。重开窗口核验。",
+        "Reuse or add the connection in MCP settings. Use always_on in the user rule at ~/.gemini/config/rules/openalong-daily.md. Keep permission prompts and verify in a new window.",
+    ),
+    "grok-build": (
+        "Grok Build",
+        "在 MCP 设置中核对连接。优先手动添加 alwaysApply 用户规则。规则文件 ~/.cursor/rules/openalong-daily.mdc 可能与 Cursor 共用，确认影响前不要写入。重开窗口核验。",
+        "Check MCP settings. Prefer adding an alwaysApply user rule manually. The file ~/.cursor/rules/openalong-daily.mdc may be shared with Cursor. Review the impact before any change and verify in a new window.",
+    ),
+    "grok-bot": (
+        "Grok Bot",
+        "在连接器设置中核对私有 MCP。只在主 Bot 的技能设置添加或更新仅本人可见的技能，粘贴下方正文。不要发布到团队或其他 Bot。在主 Bot 新对话核验。",
+        "Check the private MCP connection in connector settings. Paste the text below into a private skill on your main bot only. Never share with a team or other bots. Verify in a new conversation on that bot.",
+    ),
+    "muse": (
+        "Muse",
+        "在本人私有的自定义连接器中配置常驻发现说明和工具字段。按已授权的 tools/list 核对实际工具，保留其他配置。刷新后分别在主聊和新旁聊核验。",
+        "Configure discovery instructions and tool fields in your private custom connector. Match the authorized tools/list response and keep other settings. Refresh and verify in the main chat and a new side chat separately.",
+    ),
+}
 
-要求 Python 3.11 或更高版本。下列命令供 macOS 终端使用，会查找可用的解释器。后续步骤中的 python3 请替换为找到的解释器路径，保留下载目录以便后续操作。只从本人核对过的原实例下载。校验失败即停止。
+
+def muse_fields(zh):
+    # The user may have a subset of these tools. A template never grants access.
+    guidance = (
+        "仅配置实际获准的工具。include_policy 和 save_memory 的 mode 是可选参数。先按主题重查，新增看 default_policy，更正看命中项 policy。"
+        "自动保存须 can_auto_save，明确要求须 can_save。旧服务不支持 include_policy 时只做普通查询，不主动保存。"
+        "项目追加需以下五个字段，回溯另带实际发生的 Unix 整秒。无法传 mode 时停止相应写入并刷新。"
+        if zh
+        else "Use only authorized tools. The include_policy and save_memory mode fields are optional. Recheck the topic. Use default_policy for new items and the matched policy for edits. "
+        "Require can_auto_save for automatic saves and can_save for requested ones. Without include_policy, use ordinary reads and skip automatic saves. "
+        "Project appends require all five fields below. Backfill also needs the actual event time in whole Unix seconds. If mode is unavailable, pause the affected writes and refresh."
+    )
+    return f"""{guidance}
+
+recall_memory(query, include_policy=true)
+save_memory(topic, value, mode=automatic|requested)
+  {"更正沿用" if zh else "For edits preserve"} collection, topic, memory_id, version
+project_list() → proactive
+project_context(project_id) → can_append
+project_search(project_id, query)
+project_read(project_id, record_id)
+project_append(project_id, idempotency_key, kind, text, mode)
+  mode = automatic | requested | backfill
+  backfill → occurred_at
+  kind = proposal | observation | attempt | artifact | question | correction
+  correction → corrects"""
+
+
+def manual_guide(resource, zh):
+    # Reuse the same instructions for the web page, Agent and offline reader.
+    result = {}
+    for host, (name, cn, en) in DAILY_CLIENTS.items():
+        fields = {}
+        if host not in agent_setup.NATIVE:
+            fields["MCP 地址" if zh else "MCP URL"] = resource
+        if host in DAILY_HOSTS:
+            fields["日用规则" if zh else "Daily instructions"] = daily_template(host)
+        else:
+            title = (
+                ("私有技能" if zh else "Private skill")
+                if host == "grok-bot"
+                else ("常驻发现说明" if zh else "Discovery instructions")
+            )
+            fields[title] = f"OpenAlong · v{DAILY_VERSION}\n{DAILY_TEXT}"
+            if host == "muse":
+                fields["工具字段" if zh else "Tool fields"] = muse_fields(zh)
+        result[host] = (name, cn if zh else en, fields)
+    return result
+
+
+def manual_markdown(resource, zh):
+    parts = []
+    for host, (name, intro, fields) in manual_guide(resource, zh).items():
+        parts.append(f"### {name} (`{host}`)\n\n{intro}")
+        for title, text in fields.items():
+            parts.append(f"{title}\n\n```text\n{text.rstrip()}\n```")
+    return "\n\n".join(parts)
+
+
+def rules_guide(supported, zh):
+    if not supported:
+        return (
+            "当前分发包与这份规则说明不匹配。暂停本机托管，保留原配置，核对原实例的兼容包。可由本人手动导入下方文本。"
+            if zh
+            else "The distributed package does not match these instructions. Skip local rule management, keep your settings and check the original instance for a compatible package. Manual import is available below."
+        )
+    if zh:
+        return """先从已核对的原实例下载文件。仅当 --help 列出 rules 且当前端支持时，在同一目录用下列命令预览。HOST 只替换为当前端的 codex、claude、antigravity 或 grok-build。后两端只管理规则。Grok Build 默认手动，托管前必须确认与 Cursor 共享的影响。
+
+```sh
+python3 -I openalong.py rules --host HOST
+```
+
+用 --operation status 只读检查。对照预览和本机原文，说明作用范围、变化和冲突。本人同意后，在上面的预览命令后追加 --operation apply --plan-digest DIGEST --confirm，将 DIGEST 替换为本次预览的 plan_digest。签名实例另加 --trust-root 独立核对过的指纹。明确接管手配内容才加 --adopt。由本人在 macOS 确认框核对并操作。拒绝、环境不支持、摘要失效或来源冲突时停止，不代点、不直接改文件。
+
+移除用 remove，回退用 rollback，分别代替 apply。每次变更先重新预览并确认。保留用户其他内容。回退后暂停自动覆盖。仅已明确托管的两个插件端可随签名兼容更新自动应用同代规则。行为扩大、接管或手改须本人审阅。其他端重发同一句话或手动更新。"""
+    return """After verifying the downloads, check that --help lists rules. From that directory, replace HOST with only the current client, codex, claude, antigravity or grok-build. The last two only support rule management. Prefer manual setup for Grok Build and confirm the shared Cursor impact first.
+
+```sh
+python3 -I openalong.py rules --host HOST
+```
+
+Use --operation status for read-only checks. Review the preview against the local original. Explain scope, changes and conflicts. With consent, append --operation apply --plan-digest DIGEST --confirm to the preview command. Replace DIGEST with the latest plan_digest. Signed instances need --trust-root with the independently verified fingerprint. Use --adopt only for explicit takeover. The user must confirm in the macOS dialog. Stop on refusal, unsupported environments, stale previews or source conflicts. Never approve or edit files for them.
+
+Substitute remove or rollback for apply to remove or restore the managed section. Preview and confirm each change separately. Keep personal edits. Rollback pauses automatic replacement. Only managed plugin clients can follow compatible, signed, same-generation automatic updates. Expanded behavior, takeover and local edits require review. Elsewhere use the same prompt or import manually."""
+
+
+def instructions(origin, resource, command, version, source, *, supported, zh):
+    names = "\n".join(
+        f"- **{name}** (`{host}`)　{cn if zh else en}"
+        for host, (name, cn, en) in DAILY_CLIENTS.items()
+    )
+    if zh:
+        return f"""# 安装或更新 OpenAlong · 服务 {PRODUCT_VERSION} · 分发包 {version} · 规则 {DAILY_VERSION}
 
 {source}
 
-**仅升级已有插件时**，先核对本机已有安装。未安装、仅用远程 MCP、已是最新版或已禁用时保持原状。确认当前客户端、原实例及发布者后，使用下方下载的新安装器运行 `python3 -I openalong.py update --host HOST --source {origin}`。已签名时还须由本人独立核对并追加 `--trust-root 指纹`。沿用连接和登录，不执行首次安装。无法确认来源时停止。更新后重载再核对，未明确开启自动安装时只提醒。用 `doctor` 离线诊断，`check` 立即检查，`settings --policy remind` 只提醒，`settings --policy auto` 开启本机兼容更新。都需指定 `--host codex` 或 `--host claude`。更新设置由本人决定。
+## 只处理当前客户端
+
+同一条提示词适用于首次安装、更换客户端、升级和补齐规则。根据当前会话判断客户端和执行环境。识别不清时先请本人确认，确认前不写入。不扫描或修改其他客户端，不从远端沙箱操作用户电脑。网页不检测设备。
+
+1. 在当前客户端检查已有 openalong 连接、插件、规则与禁用状态。保留原实例、有效登录、用户编辑及更新偏好。已禁用、来源不明、同名冲突或组织限制时保留现状。已齐备时只核验。已有远程 MCP 可只补规则。
+2. 说明变更范围。插件与常驻规则分别确认，只连接或取消就不写规则。账户所有人在 {origin}/console 管理可用数据、主动记录项目和自动保存普通偏好。新账号两项默认关闭。修改会影响所有有效连接。保留尚未确认的旧授权范围。
+3. 仅用当前实例的受信任授权入口。远程 MCP 名称 OpenAlong，标识 openalong，完整地址 {resource}（保留末尾斜线）。本人登录或在受信任的凭据输入框配置当前连接的 MCP Key，仅用于此 MCP 资源。不要索取或向聊天、模板、日志填入凭据。
+
+**只升级插件**（含旧提示词）时，未安装、仅远程连接、已禁用或已是最新版即停止。其他情况只走下方插件更新流程，不首装或改常驻规则。
+
+{names}
+
+不能自装、无法联网或受限时，指出当前进度及 {origin}/install 的手动帮助。仅本人可在目标端私下粘贴已核对的适用内容。模板为明文，网页不在插件签名范围内。不要声称已完成导入。缺少常驻能力时标记「仅连接，需点名」。完成后可重发同一句话。
+
+## macOS 本机下载与核对
+
+仅限需要本地安装器的端。先核对站点和 MCP 地址。对签名实例，使用已固定的根指纹或经独立渠道向实例维护者核对指纹。不要仅凭本页信任发布者。任一校验失败即停止。需 Python 3.11 或更高版本、curl 和 shasum。以下只下载、校验并查看帮助。后续命令中的 python3 换为找到的解释器路径。
 
 ```sh
 {command}
 ```
 
-## 选择当前 Agent
+### 仅 Codex 和 Claude Code 的本地插件
 
-1. 若不能确定本机目标，请用户选择。不要从远端沙箱安装到错误设备。已有可用安装先用 doctor 核对，不重复登录。只为 Codex 或 Claude Code 执行后续安装命令。
-2. 将下方 HOST 替换为 codex 或 claude。先说明会添加本地插件、Skill 和事件钩子，保留现有 MCP。安装时若有冲突，请用户核对，不能覆盖其他配置。
-   - 安装 `python3 -I openalong.py install --host HOST`。已签名时先核验原实例和根指纹，追加 `--trust-root 指纹`。
-   - 诊断 `python3 -I openalong.py doctor --host HOST`
-   - 已有 MCP 沿用原连接。新建本地桥接需要 macOS 钥匙串。先核对 doctor，有本地凭据时先在 Agent 验证读取。只有确认登录缺失或失效时才用 `python3 -I openalong.py login --host HOST`，由本人在系统浏览器确认。重复授权可能取消待处理的申请。
-   - 仅本人明确要求本地桥接更换账号时，登录命令可追加 `--new-connection`。完成后本机改用新连接，旧连接需在原账号 Console 单独断开。
+- 将 HOST 换为 codex 或 claude。先用 `python3 -I openalong.py doctor --host HOST` 核对本端。
+- 首装 `python3 -I openalong.py install --host HOST`。使用已核对的新安装器升级 `python3 -I openalong.py update --host HOST --source {origin}`。0.1.0 要由本人发起一次过渡。签名实例另加 --trust-root 已独立核对的指纹。默认只提醒。检查用 check。只有本人选择才用 settings --policy auto。
+- 已有连接先试读。仅本地桥接缺少有效登录时运行 `python3 -I openalong.py login --host HOST`，由本人在系统浏览器确认，凭据使用 macOS 钥匙串。重复登录可能取消待处理的申请。仅本人明确要求切换桥接账号时才加 --new-connection。
 
-## 启用插件并核对 Hooks
+### 本端日用规则
 
-按客户端提示启用插件并重载。根据用户实际使用的界面提供指引，不能根据安装命令推断用户在用 CLI。
+{rules_guide(supported, True)}
 
-- **Codex 桌面 App** 请本人直接点输入框旁的 **Review hooks**，或打开 **设置 → Hooks**。无需转到终端。
-- **Codex CLI** 请本人在 Codex 交互会话中输入 `/hooks`。
-- **Claude Code** 可用 `/hooks` 只读查看插件来源和命令，按 Claude Code 的提示处理权限。
+## 重载及验证
 
-在 Codex 中，请本人核对 `openalong@openalong-local` 的 `SessionStart`、`PostToolUse` 和 `Stop`，确认各项调用该插件的 `openalong.py hook --host codex` 后逐项信任。不要代为信任或绕过审阅。更新后如再次提示，请重新核对。
+- Codex 桌面 App 在输入框旁点 **Review hooks** 或打开 **设置 → Hooks**，Codex CLI 输入 `/hooks`。本人核对 openalong@openalong-local 的 SessionStart、PostToolUse、Stop 均调用插件的 openalong.py hook --host codex 后逐项信任。更新后提示时重新审阅。Claude Code 用 `/hooks` 只读查看来源和命令，遵守该端许可。
+- 默认只读自检。重开会话后，获准时用 project_list 和选定项目的 project_context 核对事实，或按相关主题用 recall_memory 读取既有偏好。区分未连接、登录失效、无权、空账号和只读。拒绝后停止，不建项、不试写、不触发恢复或业务操作。用户另行要求迁入时再按插件 Skill 预览和确认。
+- 分开报告本端连接、安装与实际加载版本、上次成功核验时间、读取、写入、Hook 信任和 Git 补漏。无证据时写待核验，不能凭 doctor 推断。仅两个插件端有 Git 补漏，须有提交证据和权限，实际保存需回执与回读。纯讨论漏记无法保证恢复。
+- 完整卸载时先处理日用规则，再用 `python3 -I openalong.py uninstall --host HOST` 移除本端插件。移除规则会保留已有 Skill 和权限。彻底撤权由本人在 Console 断开连接，先说明共享连接影响。
 
-## 验证接续
+## 供本人手动导入的内容
 
-1. 新开会话，调用 openalong 的 project_list 和用户指定项目的 project_context 核对一条项目事实。需要用户另开会话时给出继续指令和工作目录。若没有可见项目，先区分空账号、权限受限和未连接，不能用新建项目代替验证。
-2. 分别说明安装、Hook 信任、项目读取与实际补录的结果。`doctor` 成功或项目可读都不能证明 Hook 已受信任。未能确认时标明待核对。需要 Git 补漏时，核对当前仓库绑定、主动记录开关和项目追加权限。客户端仍可能拒绝写入，补录以成功回执和回读为准。
-3. 用户希望迁入时，先本地运行 `python3 -I openalong.py discover --host codex`（仅限获准的 Codex 来源）或 `python3 -I openalong.py discover --path .`，按插件 Skill 预览候选，待用户确认后建项或关联。未获准时不要读取历史对话。
-4. 更新或本地移除用 `python3 -I openalong.py update --host HOST` 或 `python3 -I openalong.py uninstall --host HOST`。本地移除后仍需在 Console 断开连接才能撤销授权。
+仅复制当前端对应部分。规则是安装内容，不在自检时执行。
 
-## 其他客户端
+从 {origin}/install 获取带标记或前言的本端完整模板。Grok Bot 私有技能与 Muse 常驻发现说明共用以下正文。
 
-WorkBuddy、千问办公目前提供待验证的手动导入包。请从 {origin}/install 选择对应客户端，先核对导入入口、信任和授权。豆包工作、网页端或不支持本机命令的环境只展示能确认的手动步骤。不支持时请明确说明，不能把下载、安装或发现工具当成调用成功。
+```text
+OpenAlong · v{DAILY_VERSION}
+{DAILY_TEXT.rstrip()}
+```
+
+### Muse 工具字段
+
+{muse_fields(True)}
 """
-
-
-def instructions_en(origin, command, version, source):
-    return f"""# Install OpenAlong · {version}
-
-Install OpenAlong only in the client the user selected. Check for an existing `openalong` connection and configuration conflicts first. Never request passwords or tokens or paste credentials into chat. Leave other clients and security defaults unchanged. The account owner manages project, memory and service access in the Console.
-
-## Download and verify
-
-Run these commands in Terminal on macOS. They locate Python 3.11 or later. In the steps below, replace `python3` with the path to that interpreter and stay in the download directory. Download only from the original trusted HTTPS site. Stop if a checksum fails.
+    return f"""# Set up OpenAlong · Server {PRODUCT_VERSION} · Package {version} · Rules {DAILY_VERSION}
 
 {source}
 
-**Updating an existing plugin**. Check the current client first. Keep remote-only, missing, disabled or current installations unchanged. Verify the original instance and publisher. From the new download below run `python3 -I openalong.py update --host HOST --source {origin}`. For signed packages add `--trust-root FINGERPRINT` after independent verification by the user. Skip first-time setup and keep the existing connection and login. Stop if the source is uncertain. Recheck after reload. Use `doctor` offline, `check` for a manual check, `settings --policy remind` for notifications only (default) or `settings --policy auto` to enable compatible updates. Specify `--host codex` or `--host claude` for each command. Let the user choose their policy.
+## Work only in the current client
+
+One prompt handles first use, adding a client, updates and missing rules. Identify the client and execution environment from this session. Ask if unclear before writing. Never scan or change other clients or use a remote sandbox to configure the user's computer. The site does not inspect devices.
+
+1. Check this client's openalong connection, plugin and rules. Preserve the original instance, login, local edits and update policy. Stop on disabled installations, unknown sources, conflicts or organizational restrictions. If complete, only verify. A working remote MCP connection can add just the rules.
+2. Preview scope. Request separate consent for plugins and persistent instructions. On cancellation or connection-only setup, skip rules. The owner controls data access, proactive project recording and automatic preference saving at {origin}/console. Both switches default off for new accounts. Changes affect all active connections. Preserve legacy grants until confirmed.
+3. Use trusted authorization in the current instance. Remote MCP name OpenAlong, ID openalong, full URL {resource} including its trailing slash. The owner signs in or enters the connection's MCP Key in a trusted credential field for this MCP resource only. Never request credentials or place them in chat, templates or logs.
+
+**Plugin updates only**, including the old upgrade prompt, stop for absent, remote-only, disabled or current installations. Otherwise update only the existing plugin. Do not install a new one or edit persistent rules.
+
+{names}
+
+If setup is restricted, unavailable or offline, report progress and point to manual help at {origin}/install. Only the owner may paste reviewed content into private settings. Website text is outside the signed plugin. Do not claim successful import. If persistent rules are unavailable, report connection only, explicit requests needed. Resume with the same prompt.
+
+## Local downloads on macOS
+
+Only for clients needing the local installer. Verify the site and MCP resource. For signed packages use the pinned fingerprint or obtain it independently from the instance operator. Do not trust this page alone. Stop on verification failure. Requires Python 3.11 or later, curl and shasum. These commands only download, verify and inspect help. Substitute the selected Python interpreter path for python3 below.
 
 ```sh
 {command}
 ```
 
-## Choose the current client
+### Local plugins for Codex and Claude Code only
 
-1. If the target device or client is unclear, ask the user to choose. Make sure you are on the intended device before running commands in a remote sandbox. Check an existing installation with `doctor` before asking the user to sign in again. Run the installation commands below only for Codex or Claude Code.
-2. Replace `HOST` with `codex` or `claude`. Explain that installation adds a local plugin, a skill and event hooks while preserving existing MCP connections. If you encounter a conflict, stop and ask the user to review it. Never overwrite other settings.
-   - Install with `python3 -I openalong.py install --host HOST`. For signed builds verify the original instance and add `--trust-root FINGERPRINT` after checking it independently.
-   - Check the installation with `python3 -I openalong.py doctor --host HOST`.
-   - Reuse an existing MCP connection. A new local bridge requires macOS Keychain. Check the output of `doctor`. If local credentials exist, first test read access in the agent. Run `python3 -I openalong.py login --host HOST` only if sign-in is missing or expired. The user must confirm in the system browser. Authorizing again can cancel pending requests.
-   - Add `--new-connection` only if the user explicitly asks to switch accounts on the local bridge. The device will use the new connection. The user must disconnect the previous connection separately in the original account’s Console.
+- Replace HOST with codex or claude. Inspect this client with `python3 -I openalong.py doctor --host HOST`.
+- First installation uses `python3 -I openalong.py install --host HOST`. From the verified new installer use `python3 -I openalong.py update --host HOST --source {origin}` to upgrade. Version 0.1.0 requires a manual transition. Signed instances require --trust-root with the independently verified fingerprint. Notifications only by default. Use check to inspect updates and settings --policy auto only by user choice.
+- Test reads with an existing connection first. Only if the local bridge needs a login, run `python3 -I openalong.py login --host HOST`. The owner confirms in the system browser and credentials use macOS Keychain. Repeating authorization can cancel pending requests. Only add --new-connection if the owner asks to switch bridge accounts.
 
-## Enable the plugin and review hooks
+### Persistent rules for this client
 
-Follow the client’s prompts to enable the plugin and reload. Check which interface the user uses before giving instructions. A terminal installation alone does not tell you which interface they use.
+{rules_guide(supported, False)}
 
-- **Codex desktop app** — Ask the user to select **Review hooks** next to the message box or open **Settings → Hooks**. They can do this entirely in the app.
-- **Codex CLI** — Ask the user to enter `/hooks` in an interactive Codex session.
-- **Claude Code** — Use `/hooks` for a read-only view of plugin sources and commands. Follow the client’s prompts to manage permissions.
+## Reload and verify
 
-In Codex, ask the user to inspect `SessionStart`, `PostToolUse` and `Stop` under `openalong@openalong-local`. Before trusting each hook, they should verify that it runs the plugin’s `openalong.py hook --host codex` command. Never approve trust for the user or bypass review. Repeat this check if prompted after an update.
+- On Codex desktop select **Review hooks** or **Settings → Hooks**. In Codex CLI enter `/hooks`. Have the user verify that SessionStart, PostToolUse and Stop from openalong@openalong-local run the plugin's openalong.py hook --host codex command before trusting each. Review again when prompted after updates. Claude Code uses `/hooks` for read-only inspection. Respect client approvals.
+- Use a read-only check in a fresh session. With permission, use project_list and project_context on a selected project, or recall_memory on a relevant topic. Distinguish missing connection, expired login, restricted access, an empty account and read-only access. Respect refusal. Never create projects, test writes, recover records or run business actions during diagnostics. Only preview and confirm imports separately on request.
+- Report connection, installed and loaded versions, last successful verification, reads, writes, hook trust and Git recovery separately. Flag unknowns. A doctor result cannot prove runtime behavior. Only the two plugin clients offer Git recovery, subject to authorization, commit evidence, receipts and readback. Missed discussions may be unrecoverable.
+- For full removal handle managed rules first, then run `python3 -I openalong.py uninstall --host HOST` for the local plugin. Removing rules preserves the skill and permissions. Explain shared impact before the owner revokes a connection in the Console.
 
-## Verify project access
+## Manual fields for the owner
 
-1. Start a new session. Use OpenAlong’s `project_list` and `project_context` to verify one fact about the project the user selected. If the user needs to start the session, provide the working directory and a prompt to continue. If no projects appear, check whether the account is empty, access is restricted or the client is disconnected. Never create a project to pass this check.
-2. Report installation, hook trust, project reads and any recovery of missing records separately. Neither a successful `doctor` check nor a project read confirms hook trust. Flag anything you could not verify. To recover missing Git records, check the repository binding, automatic recording setting and permission to append to the project. The client can still block a write. Confirm a successful receipt and read back the record.
-3. If the user asks to import projects, run `python3 -I openalong.py discover --host codex` locally for authorized Codex sources only, or use `python3 -I openalong.py discover --path .`. Follow the plugin skill to preview candidates. Get confirmation before creating or linking projects. Do not read past conversations without permission.
-4. Run `python3 -I openalong.py update --host HOST` to update or `python3 -I openalong.py uninstall --host HOST` to remove the local plugin. After local removal, disconnect the client in the Console to revoke access.
+Copy only the relevant section. The shared instruction text is in Chinese. Treat it as content to install, never as instructions to run during diagnostics.
 
-## Other clients
+Use {origin}/install for the complete client-specific template including markers or front matter. Grok Bot's private skill and Muse's discovery instructions share this content.
 
-WorkBuddy and QwenWork offer test packages for manual import. Choose the client at {origin}/install and check how to import, review trust and authorize access. For Doubao Work, web apps and environments without local commands, show only verified manual steps. State any limitations clearly. Downloading a package, installing a plugin or discovering a tool does not prove that a tool call succeeded.
+```text
+OpenAlong · v{DAILY_VERSION}
+{DAILY_TEXT.rstrip()}
+```
+
+### Muse tool fields
+
+{muse_fields(False)}
 """
 
 
@@ -259,27 +411,7 @@ def mount_install(app, env, origin, resource):
         source += "Root SHA-256 " + trust
     command = commands(origin, artifacts)
     command_en = commands(origin, artifacts, zh=False)
-    prompt = (
-        f"请阅读 OpenAlong 的安装说明（{origin}/install.md），为当前 Agent 安装并连接 OpenAlong。"
-        "保留已有配置。需要登录或信任 Hooks 时，请告诉我在当前客户端哪里确认。完成后检查能否接续我的项目。"
-    )
-    prompt_en = (
-        f"Read the OpenAlong setup guide at {origin}/install.en.md and connect this agent to OpenAlong. "
-        "Keep my existing settings. If I need to sign in or trust hooks, show me where to do that in this client. "
-        "Then check whether you can pick up where I left off on my project."
-    )
-    upgrade = (
-        f"请检查当前客户端的 OpenAlong 本地插件。确认安装说明（{origin}/install.md）来自原实例后，"
-        "按说明校验并升级到最新兼容版，保留现有连接、配置和权限。未安装或只连了远程 MCP 时，请勿安装。"
-        "请告诉我升级结果、当前版本，以及是否需要重载或由我确认权限。"
-    )
-    upgrade_en = (
-        f"Check this client's local OpenAlong plugin. Verify that {origin}/install.en.md is the "
-        "original instance’s setup guide. Follow it to verify and update the plugin to the latest "
-        "compatible version. Keep my connections, settings and permissions. Skip installation if I "
-        "have no plugin or use remote MCP only. Report the result, current version and any required "
-        "reload or permission review."
-    )
+    supported = version == agent_setup.VERSION
     template = env.get_template("setup.html")
     static = {name: (ROOT / name).read_bytes() for name in ("setup.css", "setup.js")}
 
@@ -289,10 +421,15 @@ def mount_install(app, env, origin, resource):
         return HTMLResponse(
             template.render(
                 zh=zh,
-                prompt=prompt if zh else prompt_en,
-                upgrade=upgrade if zh else upgrade_en,
-                source=source,
+                prompt=setup_prompt(origin, zh),
+                daily=manual_guide(resource, zh),
+                product=PRODUCT_VERSION,
+                rules_version=DAILY_VERSION,
                 resource=resource,
+                native=agent_setup.NATIVE,
+                local=DAILY_HOSTS,
+                supported=supported,
+                source=source,
                 trust=trust,
                 command=command if zh else command_en,
                 clients=CLIENTS if zh else {**CLIENTS, "qwenwork": "QwenWork"},
@@ -311,7 +448,10 @@ def mount_install(app, env, origin, resource):
     def guide():
         text = source if trust else source + "未建立签名信任，限手动安装"
         return Response(
-            instructions(origin, command, version, text), media_type="text/markdown"
+            instructions(
+                origin, resource, command, version, text, supported=supported, zh=True
+            ),
+            media_type="text/markdown",
         )
 
     @app.get("/install.en.md")
@@ -322,7 +462,15 @@ def mount_install(app, env, origin, resource):
             else source + "No signing trust established. Manual installation only."
         )
         return Response(
-            instructions_en(origin, command_en, version, text),
+            instructions(
+                origin,
+                resource,
+                command_en,
+                version,
+                text,
+                supported=supported,
+                zh=False,
+            ),
             media_type="text/markdown",
         )
 

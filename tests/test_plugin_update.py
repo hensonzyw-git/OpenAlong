@@ -7,6 +7,7 @@ import sys
 import time
 import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -14,6 +15,7 @@ from sign_agent_release import make_release, sign, trust_set, write_set
 
 from personal_open_platform.hub import (
     agent_setup,
+    daily_rules,
     openalong_connect,
 )
 from personal_open_platform.hub import (
@@ -28,6 +30,15 @@ from personal_open_platform.hub.setup_site import all_assets
 
 WEB = "https://site.invalid"
 RESOURCE = "https://mcp.example.invalid/mcp/"
+
+
+def next_patch(version):
+    major, minor, patch = u.version_tuple(version)
+    return f"{major}.{minor}.{patch + 1}"
+
+
+PACKAGE = agent_setup.VERSION
+NEXT_PACKAGE = next_patch(PACKAGE)
 
 
 @pytest.fixture(scope="module")
@@ -46,7 +57,7 @@ def sources(keys, monkeypatch, tmp_path):
     first = make_release(trust, pin, key, 1, now, now + 3600)
     write_set(tmp_path / "first", first)
     with monkeypatch.context() as patch:
-        patch.setattr(agent_setup, "VERSION", "0.3.1")
+        patch.setattr(agent_setup, "VERSION", NEXT_PACKAGE)
         second = make_release(
             trust, pin, key, 2, now + 1, now + 3600, prior=tmp_path / "first"
         )
@@ -172,7 +183,7 @@ def test_release_rollback_foreign_source_and_changed_package(
     def latest():
         return u.latest_release(WEB, RESOURCE, first["root.pem"].decode(), ledger)
 
-    assert latest()["package"] == "0.3.1"
+    assert latest()["package"] == NEXT_PACKAGE
     data.update(first)
     with pytest.raises(ValueError, match="rollback"):
         latest()
@@ -200,6 +211,13 @@ def profile(monkeypatch, tmp_path):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    for name in (
+        "CODESPACES",
+        "SSH_CONNECTION",
+        "REMOTE_CONTAINERS",
+        "CODEX_CLOUD_ENVIRONMENT",
+    ):
+        monkeypatch.delenv(name, raising=False)
     for env, path in (("CODEX_HOME", ".codex"), ("CLAUDE_CONFIG_DIR", ".claude")):
         (home / path).mkdir()
         monkeypatch.setenv(env, str(home / path))
@@ -258,14 +276,220 @@ def native(host, home, mode):
 
 
 @pytest.mark.parametrize("host", ["codex", "claude"])
+@pytest.mark.parametrize("automatic", [False, True])
+def test_pre_rules_upgrade_leaves_personal_instructions_alone(
+    host, automatic, keys, profile, monkeypatch, tmp_path
+):
+    """Recreate the 0.3.0 signed receipt and absence of any rule management consent."""
+    root, key, _ = keys
+    now = int(time.time()) - 30
+    trust = trust_set(root, WEB, RESOURCE, [key.public_key()], [], 1, now, now + 86400)
+    pin = u.sha256_hex(trust["root.pem"])
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_setup, "VERSION", "0.3.0")
+        previous = make_release(trust, pin, key, 1, now, now + 3600)
+    write_set(tmp_path / "previous", previous)
+    current = make_release(
+        trust, pin, key, 2, now + 1, now + 3600, prior=tmp_path / "previous"
+    )
+    write_set(tmp_path / "current", current)
+    old = load_installer(tmp_path / "previous/0.3.0/openalong.py", monkeypatch)
+    new = load_installer(tmp_path / "current" / PACKAGE / "openalong.py", monkeypatch)
+    registry, _, hook, _ = native(host, profile, "existing")
+    for mod, data in ((old, previous), (new, current)):
+        monkeypatch.setattr(mod, "invoke", hook)
+        monkeypatch.setattr(mod, "update_get", getter(data, []))
+        monkeypatch.setattr(
+            mod.daily_rules,
+            "_daily_confirm",
+            lambda *a, **kw: pytest.fail("unexpected rule consent request"),
+        )
+    codex = profile / ".codex/AGENTS.md"
+    claude = profile / ".claude/CLAUDE.md"
+    codex.write_text("Personal instructions.\n")
+    old.lifecycle("install", host, trust_root=pin)
+    old.lifecycle("settings", host, policy="auto")
+    receipt = u.read_update_file(registry / "receipt.json")
+    assert receipt["version"] == "0.3.0"
+    assert old.compatible_update(receipt, u.unique_json(current["release.json"]))
+    assert new.lifecycle("update", host, automatic=automatic)["status"] == "updated"
+    report = new.lifecycle("doctor", host)
+    assert report["installed_version"] == PACKAGE and report["update_policy"] == "auto"
+    assert report["daily_rules"]["installed_version"] is None
+    assert codex.read_text() == "Personal instructions.\n" and not claude.exists()
+
+
+def signed_rule_update(sources, keys, monkeypatch, tmp_path, text, *, expanded=False):
+    first, _, pin, now = sources
+    # Modify the candidate source before signing. The manifest schema, permissions,
+    # hooks and targets stay unchanged, even for a change in rule behavior.
+    version = next_patch(daily_rules.DAILY_VERSION)
+    generation = daily_rules.DAILY_GENERATION + int(expanded)
+    module = tmp_path / "candidate_rules.py"
+    module.write_text(
+        Path(daily_rules.__file__).read_text()
+        + f"\nDAILY_VERSION = {version!r}\nDAILY_GENERATION = {generation}\n"
+        + f"DAILY_TEXT += {text!r} + '\\n'\n"
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_setup, "VERSION", NEXT_PACKAGE)
+        patch.setattr(daily_rules, "__file__", str(module))
+        return make_release(
+            first, pin, keys[1], 2, now + 1, now + 3600, prior=tmp_path / "first"
+        )
+
+
+@pytest.mark.parametrize(
+    "host,relative",
+    [
+        ("antigravity", ".gemini/config/rules/openalong-daily.md"),
+        ("grok-build", ".cursor/rules/openalong-daily.mdc"),
+    ],
+)
+def test_signed_standalone_rules_apply_then_recover_offline(
+    host, relative, sources, keys, profile, tmp_path, monkeypatch
+):
+    first, _, pin, _ = sources
+    upgraded = signed_rule_update(sources, keys, monkeypatch, tmp_path, "New wording.")
+    write_set(tmp_path / "upgrade", upgraded)
+    target = profile / relative
+    confirmations = []
+
+    def accept(view, operation, origin, signed, adopt):
+        assert view["host"] == host and origin == WEB and signed and not adopt
+        confirmations.append(operation)
+        return True
+
+    def run(installer, operation, trust=pin):
+        args = SimpleNamespace(
+            host=host,
+            operation="preview",
+            source=WEB,
+            trust_root=trust,
+            confirm=False,
+            adopt=False,
+            plan_digest=None,
+        )
+        args.plan_digest = installer.manual_rules(args)["plan_digest"]
+        args.operation, args.confirm = operation, True
+        return installer.manual_rules(args)
+
+    for directory, files, version in (
+        ("first", first, daily_rules.DAILY_VERSION),
+        ("upgrade", upgraded, next_patch(daily_rules.DAILY_VERSION)),
+    ):
+        release = u.unique_json(files["release.json"])
+        package = tmp_path / directory / release["package"]
+        installer = load_installer(package / "openalong.py", monkeypatch)
+        assert installer.VERSION == release["package"]
+        assert installer.daily_rules.DAILY_VERSION == version
+        calls = []
+        monkeypatch.setattr(installer, "update_get", getter(files, calls))
+        monkeypatch.setattr(installer.daily_rules, "_daily_confirm", accept)
+        with pytest.raises(ValueError, match="confirm_root_fingerprint"):
+            run(installer, "apply", "invalid")
+        assert not calls
+        applied = run(installer, "apply")
+        assert set(calls) == {"trust.json", "trust.sig", "release.json", "release.sig"}
+        assert (
+            applied["status"] == "applied" and applied["installed_version"] == version
+        )
+        assert target.read_text() == installer.daily_rules.daily_template(
+            host, managed=True
+        )
+        if directory == "first":
+            original = target.read_bytes()
+
+    assert target.read_bytes() != original and b"New wording." in target.read_bytes()
+    (package / installer.CONNECTOR).unlink()
+    monkeypatch.setattr(
+        installer, "update_get", lambda *a: pytest.fail("unexpected network access")
+    )
+    for action in ("rollback", "remove"):
+        with pytest.raises(ValueError, match="confirm_root_fingerprint"):
+            run(installer, action, "invalid")
+        result = run(installer, action)
+        if action == "rollback":
+            assert result["status"] == "rolled_back" and result["paused"]
+            assert result["installed_version"] == daily_rules.DAILY_VERSION
+            assert target.read_bytes() == original
+        else:
+            assert result["status"] == "removed" and not target.exists()
+    assert confirmations == ["apply", "apply", "rollback", "remove"]
+    assert not (profile / ".openalong/setup").exists()
+
+
+@pytest.mark.parametrize(
+    "host,automatic,expanded",
+    [("codex", True, False), ("claude", True, True), ("codex", False, False)],
+)
+def test_signed_update_honors_rule_generation_and_plugin_only_request(
+    host, automatic, expanded, sources, keys, profile, tmp_path, monkeypatch
+):
+    first, _, pin, _ = sources
+    old = load_installer(tmp_path / "first" / PACKAGE / "openalong.py", monkeypatch)
+    registry, _, hook, _ = native(host, profile, "existing")
+    monkeypatch.setattr(old, "invoke", hook)
+    monkeypatch.setattr(old, "update_get", getter(first, []))
+    old.lifecycle("install", host, trust_root=pin)
+    old.lifecycle("settings", host, policy="auto")
+    target = profile / (".codex/AGENTS.md" if host == "codex" else ".claude/CLAUDE.md")
+    target.write_text("My own instructions.\n")
+    binding = {"origin": WEB, "resource": RESOURCE, "publisher": old.ROOT_PEM}
+    rules = old.daily_rules
+    monkeypatch.setattr(rules, "_daily_confirm", lambda *args, **kwargs: True)
+    preview = rules.manage_rules(host, "preview", **binding)
+    rules.manage_rules(
+        host, "apply", **binding, plan_digest=preview["plan_digest"], confirm=True
+    )
+    original = target.read_bytes()
+    assert rules.DAILY_TEXT.encode() in original
+
+    version = next_patch(rules.DAILY_VERSION)
+    generation = rules.DAILY_GENERATION + int(expanded)
+    text = "Automatically save new categories." if expanded else "Clarified guidance."
+    signed = signed_rule_update(
+        sources, keys, monkeypatch, tmp_path, text, expanded=expanded
+    )
+    monkeypatch.setattr(old, "update_get", getter(signed, []))
+    receipt = u.read_update_file(registry / "receipt.json")
+    staged = old.check_updates(host, receipt, event="start", hint=2)
+    new = load_installer(Path(staged["candidate"]), monkeypatch)
+    monkeypatch.setattr(new, "invoke", hook)
+    monkeypatch.setattr(new, "update_get", getter(signed, []))
+    monkeypatch.setattr(
+        new.daily_rules,
+        "_daily_confirm",
+        lambda *a, **kw: pytest.fail("unexpected prompt"),
+    )
+    result = new.lifecycle("update", host, automatic=automatic)
+    assert result["status"] == "updated"
+    report = new.lifecycle("doctor", host)
+    assert report["installed_version"] == NEXT_PACKAGE
+    status = report["daily_rules"]
+    assert status["available_version"] == version
+    assert status["available_generation"] == generation
+    if automatic and not expanded:
+        assert status["installed_version"] == version
+        assert text in target.read_text()
+        assert target.read_text().startswith("My own instructions.\n")
+    else:
+        assert status["installed_version"] == rules.DAILY_VERSION
+        assert target.read_bytes() == original
+    if expanded:
+        assert result["daily_rules"]["status"] == status["status"] == "review_required"
+        assert status["installed_generation"] == rules.DAILY_GENERATION
+
+
+@pytest.mark.parametrize("host", ["codex", "claude"])
 @pytest.mark.parametrize("mode", ["existing", "bridge"])
 def test_upgrade_from_legacy_and_next_release(
     host, mode, profile, sources, tmp_path, monkeypatch
 ):
     first, second, pin, _ = sources
     registry, calls, hook, write = native(host, profile, mode)
-    a = load_installer(tmp_path / "first/0.3.0/openalong.py", monkeypatch)
-    b = load_installer(tmp_path / "second/0.3.1/openalong.py", monkeypatch)
+    a = load_installer(tmp_path / "first" / PACKAGE / "openalong.py", monkeypatch)
+    b = load_installer(tmp_path / "second" / NEXT_PACKAGE / "openalong.py", monkeypatch)
     traffic = []
     server = dict(first)
     for mod in (a, b):
@@ -392,7 +616,7 @@ def test_automatic_checks_offline_privacy_and_scope(
 ):
     _first, second, _pin, _now = sources
     key = keys[1]
-    a = load_installer(tmp_path / "first/0.3.0/openalong.py", monkeypatch)
+    a = load_installer(tmp_path / "first" / PACKAGE / "openalong.py", monkeypatch)
     data = dict(second)
     changed = u.unique_json(second["release.json"])
     changed.update(permissions=["extra-scope"], security=True)
@@ -405,7 +629,7 @@ def test_automatic_checks_offline_privacy_and_scope(
         "resource": RESOURCE,
         "host": "codex",
         "connection": "existing",
-        "version": "0.3.0",
+        "version": PACKAGE,
     }
     u.atomic_json(a.instance_home("codex") / "policy.json", {"policy": "auto"})
     result = a.check_updates("codex", receipt, event="start")
@@ -450,8 +674,8 @@ def test_no_install_on_duplicate_or_tampered_files(
 ):
     first, second, pin, _ = sources
     registry, calls, hook, _ = native("codex", profile, "existing")
-    a = load_installer(tmp_path / "first/0.3.0/openalong.py", monkeypatch)
-    b = load_installer(tmp_path / "second/0.3.1/openalong.py", monkeypatch)
+    a = load_installer(tmp_path / "first" / PACKAGE / "openalong.py", monkeypatch)
+    b = load_installer(tmp_path / "second" / NEXT_PACKAGE / "openalong.py", monkeypatch)
     for mod, data in ((a, first), (b, second)):
         monkeypatch.setattr(mod, "invoke", hook)
         monkeypatch.setattr(mod, "update_get", getter(data, []))
@@ -471,7 +695,7 @@ def test_no_install_on_duplicate_or_tampered_files(
         b.lifecycle("update", "codex")
     assert old.read_text() == "user edited"
     old.write_bytes(backup)
-    installer = tmp_path / "second/0.3.1/openalong.py"
+    installer = tmp_path / "second" / NEXT_PACKAGE / "openalong.py"
     installer.write_bytes(installer.read_bytes() + b"\n")
     with pytest.raises(ValueError, match="checksum"):
         b.lifecycle("update", "codex")
@@ -481,8 +705,8 @@ def test_no_install_on_duplicate_or_tampered_files(
 def test_update_recovery_and_loaded_evidence(sources, profile, monkeypatch, tmp_path):
     first, second, pin, _ = sources
     registry, calls, hook, _ = native("codex", profile, "existing")
-    a = load_installer(tmp_path / "first/0.3.0/openalong.py", monkeypatch)
-    b = load_installer(tmp_path / "second/0.3.1/openalong.py", monkeypatch)
+    a = load_installer(tmp_path / "first" / PACKAGE / "openalong.py", monkeypatch)
+    b = load_installer(tmp_path / "second" / NEXT_PACKAGE / "openalong.py", monkeypatch)
     for mod, data in ((a, first), (b, second)):
         monkeypatch.setattr(mod, "invoke", hook)
         monkeypatch.setattr(mod, "update_get", getter(data, []))
@@ -514,7 +738,7 @@ def test_update_recovery_and_loaded_evidence(sources, profile, monkeypatch, tmp_
         )
         b.observe_hook("codex", {"hook_event_name": "SessionStart"})
         assert started[0][-2:] == ["--event", "start"]
-    assert b.lifecycle("doctor", "codex")["loaded_version"] == "0.3.1"
+    assert b.lifecycle("doctor", "codex")["loaded_version"] == NEXT_PACKAGE
     assert b.lifecycle("doctor", "codex")["verified_version"] is None
     b.observe_hook(
         "codex",
@@ -524,7 +748,7 @@ def test_update_recovery_and_loaded_evidence(sources, profile, monkeypatch, tmp_
             "tool_response": {"structuredContent": {"projects": []}},
         },
     )
-    assert b.lifecycle("doctor", "codex")["verified_version"] == "0.3.1"
+    assert b.lifecycle("doctor", "codex")["verified_version"] == NEXT_PACKAGE
     assert b.lifecycle("update", "codex")["status"] == "already_installed"
     assert not marker.exists() and len(calls) == 2
 
@@ -535,8 +759,8 @@ def test_interrupted_upgrade_preserves_retry_or_explicit_removal(
 ):
     first, second, pin, _ = sources
     registry, calls, hook, _ = native("codex", profile, "existing")
-    a = load_installer(tmp_path / "first/0.3.0/openalong.py", monkeypatch)
-    b = load_installer(tmp_path / "second/0.3.1/openalong.py", monkeypatch)
+    a = load_installer(tmp_path / "first" / PACKAGE / "openalong.py", monkeypatch)
+    b = load_installer(tmp_path / "second" / NEXT_PACKAGE / "openalong.py", monkeypatch)
     for mod, data in ((a, first), (b, second)):
         monkeypatch.setattr(mod, "invoke", hook)
         monkeypatch.setattr(mod, "update_get", getter(data, []))
@@ -586,8 +810,8 @@ def test_running_bridge_stages_once_and_installs_after_clean_exit(
     first, second, pin, _ = sources
     host = "codex"
     registry, calls, hook, _ = native(host, profile, "bridge")
-    a = load_installer(tmp_path / "first/0.3.0/openalong.py", monkeypatch)
-    b = load_installer(tmp_path / "second/0.3.1/openalong.py", monkeypatch)
+    a = load_installer(tmp_path / "first" / PACKAGE / "openalong.py", monkeypatch)
+    b = load_installer(tmp_path / "second" / NEXT_PACKAGE / "openalong.py", monkeypatch)
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(a, "invoke", hook)
     monkeypatch.setattr(a, "update_get", getter(first, []))
@@ -660,7 +884,7 @@ def test_reject_tampered_partial_and_expired_metadata(
     live = u.unique_json(first["release.json"])
     trust = u.unique_json(first["trust.json"])
     modified = dict(first)
-    modified["0.3.0/openalong.py"] = b"not the right installer"
+    modified[f"{PACKAGE}/openalong.py"] = b"not the right installer"
     monkeypatch.setattr(u, "update_get", getter(modified, []))
     with pytest.raises(ValueError, match="checksum"):
         u.fetch_components(live, tmp_path)
@@ -692,10 +916,10 @@ def test_static_site_isolation_and_signed_downloads(sources, tmp_path, monkeypat
     for name, data in first.items():
         assert client.get("/downloads/" + name).content == data
     for name in (
-        "0.3.1/openalong.py",
-        "0.3.0/receipt.json",
-        "0.3.0/trust.json",
-        "0.3.0/unknown.zip",
+        f"{NEXT_PACKAGE}/openalong.py",
+        f"{PACKAGE}/receipt.json",
+        f"{PACKAGE}/trust.json",
+        f"{PACKAGE}/unknown.zip",
     ):
         assert client.get("/downloads/" + name).status_code == 404
     with pytest.raises(ValueError, match="wrong_release_instance"):
@@ -714,18 +938,18 @@ def test_service_only_release_preserves_signed_packages(
     import sign_agent_release as publisher
 
     first, _, pin, now = sources
-    monkeypatch.setattr(publisher, "PRODUCT_VERSION", "0.3.1")
+    monkeypatch.setattr(publisher, "PRODUCT_VERSION", next_patch(PRODUCT_VERSION))
     renewed = make_release(
         first, pin, keys[1], 2, now + 10, now + 3600, prior=tmp_path / "first"
     )
     original = u.unique_json(first["release.json"])
     replacement = u.unique_json(renewed["release.json"])
     assert replacement["bundle"] == original["bundle"]
-    assert replacement["product"] == "0.3.1"
-    assert replacement["package"] == "0.3.0"
-    assert replacement["history"][0]["version"] == "0.3.0"
+    assert replacement["product"] == next_patch(PRODUCT_VERSION)
+    assert replacement["package"] == PACKAGE
+    assert replacement["history"][0]["version"] == PRODUCT_VERSION
     for name in u.UPDATE_FILES:
-        assert renewed["0.3.0/" + name] == first["0.3.0/" + name]
+        assert renewed[f"{PACKAGE}/" + name] == first[f"{PACKAGE}/" + name]
     monkeypatch.setattr(agent_setup, "SKILL", "modified content")
     with pytest.raises(ValueError, match="same_version_different_bundle"):
         make_release(
@@ -798,7 +1022,9 @@ def test_check_interval_and_recovery_after_failed_download(
     sources, profile, tmp_path, monkeypatch
 ):
     first, next_release, _, _ = sources
-    installer = load_installer(tmp_path / "first/0.3.0/openalong.py", monkeypatch)
+    installer = load_installer(
+        tmp_path / "first" / PACKAGE / "openalong.py", monkeypatch
+    )
     host = "codex"
     folder = installer.instance_home(host)
     cache = folder / "last.json"
@@ -808,7 +1034,7 @@ def test_check_interval_and_recovery_after_failed_download(
         "resource": RESOURCE,
         "host": host,
         "connection": "existing",
-        "version": "0.3.0",
+        "version": PACKAGE,
         "bundle": u.unique_json(first["release.json"])["bundle"],
     }
     calls = []

@@ -19,6 +19,11 @@ def release(resource):
     return all_assets("https://site.invalid", resource, "")
 
 
+def simulate_update(monkeypatch):
+    major, minor, patch = setup.updates.version_tuple(setup.VERSION)
+    monkeypatch.setattr(setup, "VERSION", f"{major}.{minor}.{patch + 1}")
+
+
 @pytest.fixture(autouse=True)
 def private_home(tmp_path, monkeypatch):
     monkeypatch.setattr(setup, "URL", "https://mcp.example.invalid/mcp/")
@@ -217,7 +222,7 @@ def test_plugin_packages(host):
 
 def test_standalone_cli(tmp_path):
     script = tmp_path / "openalong.py"
-    script.write_bytes(Path(setup.__file__).read_bytes())
+    script.write_bytes(setup.installer_bytes())
 
     def run(*args):
         return subprocess.run(
@@ -265,7 +270,7 @@ def test_never_adopt_conflicting_or_edited_install(monkeypatch, private_home):
     with setup.write_bundle(root, "codex", "existing", root / setup.CONNECTOR):
         assert not (root / "plugins/openalong/.mcp.json").exists()
     old = (root / "receipt.json").read_bytes()
-    monkeypatch.setattr(setup, "VERSION", "0.3.1")
+    simulate_update(monkeypatch)
     with (
         pytest.raises(RuntimeError),
         setup.write_bundle(root, "codex", "existing", root / setup.CONNECTOR),
@@ -464,7 +469,7 @@ def test_resume_native_failure_and_preserve_mcp(private_home, monkeypatch):
     assert setup.lifecycle("login", "codex")["status"] == "existing_connection"
     assert setup.lifecycle("doctor", "codex")["status"] == "installed"
     assert commands == ["marketplace", "add", "add"]
-    monkeypatch.setattr(setup, "VERSION", "0.3.1")
+    simulate_update(monkeypatch)
     with pytest.raises(ValueError, match="review_changes"):
         setup.lifecycle("install", "codex")
     assert setup.lifecycle("update", "codex")["status"] == "updated"
@@ -501,6 +506,11 @@ def test_legacy_mcp_and_unsafe_target(private_home):
     )
     with pytest.raises(ValueError, match="conflict"):
         setup.existing_mcp("codex")
+    previous = config.read_text()
+    config.write_text(previous.replace('"file"', "123"))
+    with pytest.raises(ValueError, match="conflict"):
+        setup.existing_mcp("codex")
+    config.write_text(previous)
     profile = private_home / "profiles.json"
     config.write_text(config.read_text().replace('"file"', json.dumps(str(profile))))
     for url in ("https://elsewhere.invalid/mcp/", setup.URL):
@@ -634,6 +644,13 @@ def test_plugin_hook_protocol(repo, run_hook, host, prefix, shape):
     )
     sha = commit(repo)
     assert sha in send("Stop", host=host)["reason"]
+
+
+def test_unbound_checkpoint_never_creates_local_state(private_home, monkeypatch):
+    monkeypatch.setattr(setup, "URL", "")
+    with pytest.raises(ValueError, match="instance_package_required"):
+        setup.checkpoint("codex")
+    assert not (private_home / ".openalong").exists()
 
 
 def test_preserve_other_instance_and_isolate_hook_data(private_home, monkeypatch):

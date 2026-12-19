@@ -9,20 +9,21 @@
 .install .welcome p{font-size:1.1rem;max-width:36em}
 .install .prompt-card,.install .choices{background:#fff;border:1px solid var(--edge);padding:clamp(20px,4vw,32px);border-radius:20px}
 .install .prompt-card{box-shadow:0 12px 38px #1641360c}
-.install .prompt-card+.prompt-card{margin-top:16px}
-.install #upgrade{user-select:all;overflow-wrap:anywhere;line-height:1.7}
 .install .release-source{font-size:.9rem;color:var(--muted);overflow-wrap:anywhere}
 .install #prompt{color:var(--ink);font-size:1.16rem;line-height:1.8;margin:0 0 22px;overflow-wrap:anywhere;user-select:all}
 .install .tools{justify-content:flex-start;gap:22px}
 .install #copied{margin:0;padding:6px 0;min-height:34px;font-size:.93rem;color:var(--green)}
 .install h2,.install h3{margin-top:0}
-.install .targets{justify-content:flex-start;margin:16px 0;padding-bottom:18px;border-bottom:1px solid var(--edge)}
+.install .targets{justify-content:flex-start;margin-top:16px}
+.install #help section:not([hidden]){margin-top:18px;padding-top:18px;border-top:1px solid var(--edge)}
+.install #help details+details{margin-top:10px}
+.install #help h4{margin:16px 0 4px}
 .install .targets label{display:inline;margin:0}
 .install select{min-width:165px}
 .install details{border:0;margin:18px 0 0;padding:0}
 .install summary{color:var(--green);font-weight:600}
 .install footer{padding:26px 0 0;color:var(--muted);font-size:.91rem}
-.install pre{font-size:13px;overflow-wrap:anywhere}
+.install pre{font-size:13px;overflow-wrap:anywhere;max-height:21rem;overflow:auto}
 @media(max-width:540px){
   .install .mast{font-size:13px;row-gap:8px;padding:18px 0 0}
   .install .brand{font-size:18px}
