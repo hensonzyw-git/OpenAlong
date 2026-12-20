@@ -199,12 +199,15 @@ recall_memory(query, include_policy=true)
 save_memory(topic, value, mode=automatic|requested)
   {"更正沿用" if zh else "For edits preserve"} collection, topic, memory_id, version
 project_list() → proactive
-project_context(project_id) → can_append
+project_context(project_id) → can_append, proactive
 project_search(project_id, query)
+  {"以上两项按需传" if zh else "Optional on both"} topic, before_id
 project_read(project_id, record_id)
 project_append(project_id, idempotency_key, kind, text, mode)
   mode = automatic | requested | backfill
   backfill → occurred_at
+  {"按需传" if zh else "Optional"} topic, reason, outcome, next_step, version, stage
+  Git → commit, repository_id, occurred_at
   kind = proposal | observation | attempt | artifact | question | correction
   correction → corrects"""
 
@@ -314,6 +317,7 @@ def instructions(origin, resource, command, version, source, *, supported, zh):
 
 - Codex 桌面 App 在输入框旁点 **Review hooks** 或打开 **设置 → Hooks**，Codex CLI 输入 `/hooks`。本人核对 openalong@openalong-local 的 SessionStart、PostToolUse、Stop 均调用插件的 openalong.py hook --host codex 后逐项信任。更新后提示时重新审阅。Claude Code 用 `/hooks` 只读查看来源和命令，遵守该端许可。
 - 默认只读自检。重开会话后，获准时用 project_list 和选定项目的 project_context 核对事实，或按相关主题用 recall_memory 读取既有偏好。区分未连接、登录失效、无权、空账号和只读。拒绝后停止，不建项、不试写、不触发恢复或业务操作。用户另行要求迁入时再按插件 Skill 预览和确认。
+- 项目可读时仍须检查当前工具清单。project_append 须有 mode，历史查询应有 topic 和 before_id。缺项时说明受限范围。ChatGPT 自定义插件在原连接设置的「管理应用」中刷新工具，再重开 Codex 会话核对。仅重载本地插件不能刷新云端定义。无需删除连接，不能用试写代替验证。
 - 分开报告本端连接、安装与实际加载版本、上次成功核验时间、读取、写入、Hook 信任和 Git 补漏。无证据时写待核验，不能凭 doctor 推断。仅两个插件端有 Git 补漏，须有提交证据和权限，实际保存需回执与回读。纯讨论漏记无法保证恢复。
 - 完整卸载时先处理日用规则，再用 `python3 -I openalong.py uninstall --host HOST` 移除本端插件。移除规则会保留已有 Skill 和权限。彻底撤权由本人在 Console 断开连接，先说明共享连接影响。
 
@@ -372,6 +376,7 @@ Only for clients needing the local installer. Verify the site and MCP resource. 
 
 - On Codex desktop select **Review hooks** or **Settings → Hooks**. In Codex CLI enter `/hooks`. Have the user verify that SessionStart, PostToolUse and Stop from openalong@openalong-local run the plugin's openalong.py hook --host codex command before trusting each. Review again when prompted after updates. Claude Code uses `/hooks` for read-only inspection. Respect client approvals.
 - Use a read-only check in a fresh session. With permission, use project_list and project_context on a selected project, or recall_memory on a relevant topic. Distinguish missing connection, expired login, restricted access, an empty account and read-only access. Respect refusal. Never create projects, test writes, recover records or run business actions during diagnostics. Only preview and confirm imports separately on request.
+- Check the current project_append tool for mode and the history tools for topic and before_id. Report affected operations separately. For a custom ChatGPT plugin refresh tools in the original app settings and verify in a new Codex session. Reloading a local plugin alone does not refresh hosted metadata. Keep the existing connection. Do not send a test write.
 - Report connection, installed and loaded versions, last successful verification, reads, writes, hook trust and Git recovery separately. Flag unknowns. A doctor result cannot prove runtime behavior. Only the two plugin clients offer Git recovery, subject to authorization, commit evidence, receipts and readback. Missed discussions may be unrecoverable.
 - For full removal handle managed rules first, then run `python3 -I openalong.py uninstall --host HOST` for the local plugin. Removing rules preserves the skill and permissions. Explain shared impact before the owner revokes a connection in the Console.
 

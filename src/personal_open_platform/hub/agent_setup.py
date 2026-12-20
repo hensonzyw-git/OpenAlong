@@ -29,7 +29,7 @@ if __package__:
     from . import daily_rules
     from . import plugin_update as updates
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 WEB = ""
 ROOT_PEM = ""
 CONNECTOR_SHA256 = ""
@@ -41,10 +41,17 @@ PLUGIN = "openalong@" + MARKET
 URL = ""
 SHA = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 MCP_TOOL = (
-    r"mcp__(?:codex_apps__|plugin_openalong_|plugin:openalong:)?"
-    r"openalong__project[._](list|append|search)"
+    r"mcp__(?:codex_apps__openalong(?:__|[._])|"
+    r"(?:plugin_openalong_|plugin:openalong:)?openalong__)"
+    r"project[._](list|context|append|search)"
 )
-SKILL = """---
+CHECK_SCOPE = (
+    "本人拒绝或未授权时跳过，勿补传被拒内容。"
+    "交付前按本轮实际提案或调整逐项核对原项目记录，即使没有 Git 提交。"
+    "仅在当前主动开关和追加权均有效且支持 mode 时用 automatic 补确定的缺项。"
+    "纯查询、无变化不写，结果不明先查原记录，勿换连接或模式。"
+)
+SKILL = f"""---
 name: openalong
 description: 接续已有工作项目，迁入选中的工作区、追溯决定、核验遗漏并记录进展。使用 OpenAlong 共享个人偏好和已开通服务。适用于换 Agent、开新会话、项目进展或纠正记忆。
 ---
@@ -63,9 +70,9 @@ description: 接续已有工作项目，迁入选中的工作区、追溯决定�
 
 ## 记录与核验
 
-- 项目、事项、授权必须匹配。选择和理由、尝试结果、产物、风险、后续行动有实质变化时，先查 project_list 的 proactive 和目标项目的 can_append。两者都为 true 才用 project_append 的 mode=automatic 主动写入。本人明确要求记录用 requested，明确要求回溯才用 backfill 并提供整秒 occurred_at。不要用后一类模式绕过自动开关。绝不提交聊天全文、私密原文或未核实的推断。
-- project_append 必填 project_id、idempotency_key、kind、text。可带 topic、reason、outcome、next_step、occurred_at。更正使用 kind=correction 和 corrects。手动提供 Git 证据时传完整 commit、repository_id 和真实 occurred_at。Hook 提供补漏参数时原样传入，服务端会核对并补齐仓库和事件标识。未核实回执先查原记录。记录工作不构成批准决定。
-- 主动检查只在已授权项目内核对事实。Hook 只知道提交定位和已核对的回执。遇到撤权、断网、证据不可见、目标有歧义时不提交，说明缺口。引用知识库原文或使用其他服务时先 search_services，再按结果选择操作。写入申请不等于执行，按本人和服务方要求进行确认。
+{daily_rules.PROJECT_RULES}
+- 仅传必要摘要，绝不提交聊天全文、私密原文或推断。可带 topic、reason、outcome、next_step。更正用 kind=correction 和 corrects。手动提供 Git 证据时传完整 commit、repository_id 和真实 occurred_at。Hook 补漏参数按原样传递，属性不全时说明未核对。
+- 主动检查只在已授权项目内核对事实。Hook 根据仓库绑定、当前权限和回执提醒核对，不读聊天，不证明整轮已记录。遇到撤权、断网、证据不可见、目标有歧义时不提交，说明缺口。引用知识库原文或使用其他服务时先 search_services，再按结果选择操作。写入申请不等于执行，按本人和服务方要求进行确认。
 
 ## 个人记忆
 
@@ -340,18 +347,40 @@ def unpack(response):
         not isinstance(response, dict)
         or response.get("isError")
         or response.get("is_error")
+        or response.get("error")
     ):
         return {}
     for field in ("structuredContent", "structured_content", "result", "content"):
         if response.get(field):
-            nested = unpack(response[field])
-            if nested:
-                return nested
+            # Never replace a structured failure with a success from display text.
+            return unpack(response[field])
     return response
 
 
 def context(name, value):
     return {"hookSpecificOutput": {"hookEventName": name, "additionalContext": value}}
+
+
+def valid_project_result(tool, args, response, owner, rid):
+    """Only accept evidence for the project bound by this session's last list."""
+    pid = args.get("project_id") if isinstance(args, dict) else None
+    if not isinstance(pid, str) or digest(pid + "\n" + rid) != owner:
+        return False
+    if tool == "context":
+        return (
+            response.get("id") == pid
+            and response.get("can_append") is True
+            and response.get("proactive") is True
+        )
+    if tool == "append":
+        record_id = response.get("record_id")
+        return (
+            response.get("status") == "recorded"
+            and isinstance(record_id, str)
+            and bool(record_id.strip())
+        )
+    records = response.get("records")
+    return isinstance(records, list) and all(isinstance(r, dict) for r in records)
 
 
 def private_folder(path, *, parent=False):
@@ -440,22 +469,29 @@ def hook(host, data):
             return intro
         response = unpack(data.get("tool_response"))
         if tool == "list":
-            if not isinstance(response.get("projects"), list):
+            projects = response.get("projects")
+            if not isinstance(projects, list) or not all(
+                isinstance(p, dict)
+                and isinstance(p.get("id"), str)
+                and p["id"].strip()
+                and isinstance(p.get("bindings"), list)
+                and all(isinstance(b, dict) for b in p["bindings"])
+                for p in projects
+            ):
                 # Missing or failed reads cannot prove revocation. Leave pending
                 # locators intact but disallow recovery until the next valid read.
                 db.execute("DELETE FROM sessions WHERE id=?", (sid,))
                 return {}
             matches = [
                 p
-                for p in response.get("projects", [])
-                if any(b.get("repository_id") == rid for b in p.get("bindings", []))
+                for p in projects
+                if any(b.get("repository_id") == rid for b in p["bindings"])
             ]
             first = db.execute(
                 "INSERT OR IGNORE INTO seen VALUES(?)", (digest(rid),)
             ).rowcount
             if (
                 len(matches) != 1
-                or not matches[0].get("id")
                 or response.get("proactive") is not True
                 or matches[0].get("can_append") is not True
             ):
@@ -493,6 +529,13 @@ def hook(host, data):
         ).fetchone()
         if not active:
             return {}
+        args = data.get("tool_input")
+        if tool in ("context", "search", "append") and not valid_project_result(
+            tool, args, response, owner, rid
+        ):
+            # An error is not a receipt. Keep pending commits until a fresh list.
+            db.execute("DELETE FROM sessions WHERE id=?", (sid,))
+            return {}
 
         # Keep only commit locators and hashed associations. A failed or interrupted
         # turn leaves the previous HEAD and unverified commits for the next session.
@@ -515,20 +558,16 @@ def hook(host, data):
                 [(owner, r["commit"], r["occurred_at"]) for r in rows],
             )
             db.execute("UPDATE points SET head=? WHERE worktree=?", (head, tree))
+        if tool == "context":
+            return {} if args.get("before_id") else context(name, CHECK_SCOPE)
         if tool in ("search", "append"):
-            args = data.get("tool_input") or {}
-            if digest(args.get("project_id", "") + "\n" + rid) != owner:
-                return {}
-            records = (
-                response.get("records", [])
-                if tool == "search"
-                else (
-                    [args]
-                    if response.get("status") == "recorded"
-                    and response.get("record_id")
-                    else []
-                )
-            )
+            if (
+                tool == "append"
+                and args.get("mode") == "automatic"
+                and not args.get("commit")
+            ):
+                return context(name, "该回执只核实本条，未核对整轮。" + CHECK_SCOPE)
+            records = [args] if tool == "append" else response["records"]
             for record in records:
                 sha = record.get("commit")
                 if sha and (
@@ -554,7 +593,9 @@ def hook(host, data):
         if not missing or data.get("stop_hook_active"):
             return {}
         reason = (
-            "OpenAlong 有 Git 提交尚未核对。先查 project_list，确认原项目绑定唯一、"
+            "OpenAlong 有 Git 提交尚未核对。本人拒绝时跳过，勿补传被拒内容。"
+            "缺 mode、commit 或 occurred_at 时停写并提示刷新工具。"
+            "先查 project_list，确认原项目绑定唯一、"
             "proactive 和 can_append 仍开启，再用 project_search 按完整 commit 核对已有记录。"
             "仅对确认漏写且能核实的提交调用 project_append，mode=automatic，kind=artifact，"
             "逐项原样传以下三个字段，另填 project_id 和 text，不填 repository_id 或 event_id。"

@@ -305,7 +305,7 @@ def run_hook(repo):
             "cwd": str(repo),
             "transcript_path": "never-read",
         }
-        if evt in ("list", "append", "search"):
+        if evt in ("list", "context", "append", "search"):
             data.update(
                 hook_event_name="PostToolUse",
                 tool_name=(
@@ -362,6 +362,7 @@ def test_missing_append_one_retry_and_resume(repo, run_hook, host):
             "project_id": "project-id",
             "repository_id": rid,
             "commit": sha,
+            "mode": "automatic",
             "text": "super private",
         },
         result={"record_id": "ref", "status": "recorded"},
@@ -571,8 +572,123 @@ def test_hook_rechecks_only_after_known_binding(repo, run_hook):
             "structuredContent": {"status": "recorded", "record_id": "bad"},
         },
     )
-    prompt = send("Stop")["reason"]
+    assert not send("Stop")  # Failed receipt invalidated the session, not the commit.
+    prompt = send("list")["hookSpecificOutput"]["additionalContext"]
     assert sha not in prompt and next_sha in prompt
+    assert "拒绝" in prompt and "缺 mode" in prompt
+    assert not send("Stop")
+
+
+@pytest.mark.parametrize("host", setup.NATIVE)
+def test_no_commit_hints_are_conditional_and_do_not_store_text(run_hook, host):
+    rid, send = run_hook
+    args = {"project_id": "project-id"}
+    data = {"id": "project-id", "proactive": True, "can_append": True}
+    private = "private plan text"
+
+    def read(**fields):
+        return send(
+            "context",
+            host=host,
+            tool_input=args | fields,
+            result=data | {"recent_records": [{"text": private}]},
+        )
+
+    send("SessionStart", host=host)
+    assert not read()
+    other = dict(data, id="other", bindings=[])
+    bound = dict(data, bindings=[{"repository_id": rid}])
+    assert not send(
+        "list", host=host, result={"projects": [other, bound], "proactive": True}
+    )
+    assert not read(before_id="older")
+    assert read() == setup.context("PostToolUse", setup.CHECK_SCOPE)
+    assert "拒绝" in setup.CHECK_SCOPE and "无变化不写" in setup.CHECK_SCOPE
+    for mode in ("requested", "backfill", "automatic"):
+        reply = send(
+            "append",
+            host=host,
+            tool_input=dict(args, mode=mode, kind="proposal", text=private),
+            result={"status": "recorded", "record_id": "one"},
+        )
+        if mode == "automatic":
+            assert "只核实本条" in str(reply) and setup.CHECK_SCOPE in str(reply)
+            assert private not in str(reply)
+        else:
+            assert not reply
+    assert not send("Stop", host=host)
+    db = (
+        Path.home()
+        / ".openalong"
+        / "checks"
+        / f"{host}-{setup.digest(setup.URL)}.sqlite"
+    )
+    assert private.encode() not in db.read_bytes()
+    assert not send(
+        "list",
+        host=host,
+        result={
+            "projects": [bound, dict(other, bindings=bound["bindings"])],
+            "proactive": True,
+        },
+    )
+    assert not read()
+
+
+@pytest.mark.parametrize(
+    ("tool", "result"),
+    [
+        ("context", {"id": "other", "proactive": True, "can_append": True}),
+        ("context", {"id": "project-id", "proactive": False, "can_append": True}),
+        ("context", {"id": "project-id", "proactive": True, "can_append": False}),
+        ("append", {"status": "recorded"}),
+        ("append", {"status": "recorded", "record_id": True}),
+        ("append", {"error": "missing_project_append_mode"}),
+        ("search", {"records": [None]}),
+        ("list", {"projects": [None]}),
+        ("list", {"projects": [{"id": "  ", "bindings": []}]}),
+    ],
+)
+def test_inconclusive_result_requires_fresh_list(run_hook, tool, result):
+    _, send = run_hook
+    args = {"project_id": "project-id", "mode": "automatic"}
+    receipt = {"status": "recorded", "record_id": "valid"}
+    send("SessionStart")
+    send("list")
+    assert not send(tool, tool_input=args, result=result)
+    assert not send("append", tool_input=args, result=receipt)
+    send("list")
+    assert send("append", tool_input=args, result=receipt)
+    assert not send("append", tool_input=dict(args, project_id="other"), result=receipt)
+    assert not send("append", tool_input=args, result=receipt)
+
+
+def test_nested_failure_is_not_a_receipt_for_git_or_discussion(repo, run_hook):
+    rid, send = run_hook
+    send("SessionStart")
+    send("list")
+    args = {"project_id": "project-id", "mode": "automatic"}
+    failure = {"error": "forbidden"}
+    receipt = {"status": "recorded", "record_id": "saved"}
+    conflicting = {
+        "structuredContent": failure,
+        "content": [{"type": "text", "text": json.dumps(receipt)}],
+    }
+    for response in (
+        [{"type": "text", "text": json.dumps(failure)}],
+        json.dumps({"content": [{"type": "text", "text": json.dumps(failure)}]}),
+        conflicting,
+    ):
+        assert not send("append", tool_input=args, tool_response=response)
+        assert not send("append", tool_input=args, result=receipt)
+        send("list")
+    sha = commit(repo)
+    git_args = dict(args, repository_id=rid, commit=sha)
+    assert not send("append", tool_input=git_args, tool_response=conflicting)
+    assert sha in str(send("list"))
+    assert not send("append", tool_input=git_args, result=receipt)
+    assert not send("list", session="another")
+    assert not send("Stop", session="another")
 
 
 @pytest.mark.parametrize(
@@ -580,6 +696,8 @@ def test_hook_rechecks_only_after_known_binding(repo, run_hook):
     [
         ("codex", "mcp__openalong__", "rpc"),
         ("codex", "mcp__codex_apps__openalong__", "blocks"),
+        ("codex", "mcp__codex_apps__openalong_", "rpc"),
+        ("codex", "mcp__codex_apps__openalong.", "blocks"),
         ("claude", "mcp__plugin_openalong_openalong__", "text"),
     ],
 )
@@ -592,9 +710,15 @@ def test_plugin_hook_protocol(repo, run_hook, host, prefix, shape):
     bundle = setup.plugin_files(host)
     hooks = json.loads(bundle["hooks/hooks.json"])["hooks"]
     matcher = hooks["PostToolUse"][0]["matcher"]
-    for name in ("project_list", "project_append", "project_search"):
+    assert (
+        setup.daily_rules.PROJECT_RULES in bundle["skills/openalong/SKILL.md"].decode()
+    )
+    for name in ("project_list", "project_context", "project_append", "project_search"):
         assert re.fullmatch(matcher, prefix + name)
     assert not re.fullmatch(matcher, "mcp__other_openalong__project_list")
+    assert not re.fullmatch(matcher, "mcp__openalong_project_list")
+    assert not re.fullmatch(matcher, "mcp__codex_apps__openalong_project_context_extra")
+    assert not re.fullmatch(matcher, "mcp__codex_apps__openalongXproject_context")
     if host == "codex":
         assert (
             json.loads(bundle[".codex-plugin/plugin.json"])["mcpServers"]

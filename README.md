@@ -6,6 +6,8 @@
 
 例如，你可以让一个 Agent 记录读书会的候选书单，让另一台电脑上的 Agent 读取进展。第二个 Agent 只需要这个项目的读取权限，无需访问你的其他记录。
 
+在项目中启用主动记录后，Agent 会在交付前核对具体提案及后续变更。已有托管规则升级到代际 2 时需要重新预览确认。连接只读或缺少写入参数时，参见[工具列表与权限核对](docs/openalong-agent-install.md#项目能读计划却没有保存)。
+
 ## 在本机启动
 
 在 macOS 或 Linux 上安装 Git 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。仓库指定了 Python 3.12，uv 可在首次启动时下载解释器和锁定的依赖。个人模式不需要域名、云端账号、额外数据库或模型 API Key。

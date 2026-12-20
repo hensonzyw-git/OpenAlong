@@ -53,10 +53,28 @@ def auto(host, **kw):
     )
 
 
-def bump(monkeypatch, version="0.3.2", generation=1):
+def bump(monkeypatch, version="0.3.3", generation=2):
     monkeypatch.setattr(daily, "DAILY_VERSION", version)
     monkeypatch.setattr(daily, "DAILY_GENERATION", generation)
     monkeypatch.setattr(daily, "DAILY_TEXT", daily.DAILY_TEXT + "Updated guidance.\n")
+
+
+@pytest.mark.parametrize("host", ["codex", "claude"])
+def test_legacy_receipt_preserves_rules_until_new_review(host, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(daily, "DAILY_VERSION", "0.3.1")
+        patch.setattr(daily, "DAILY_GENERATION", 1)
+        patch.setattr(
+            daily, "DAILY_TEXT", "## OpenAlong 日用\n\nPrevious instructions.\n"
+        )
+        change(host)
+    previous = target(host).read_bytes()
+    assert auto(host)["status"] == "review_required"
+    assert target(host).read_bytes() == previous
+    assert daily.PROJECT_RULES in call(host)["candidate"]
+    assert change(host)["status"] == "applied"
+    assert daily.PROJECT_RULES in target(host).read_text()
+    assert "Previous instructions" not in target(host).read_text()
 
 
 @pytest.mark.parametrize("host", FILES)
@@ -340,7 +358,7 @@ def test_manual_rollback_pauses_until_explicit_reapply(monkeypatch):
 def test_cross_generation_review_is_visible_after_rollback(monkeypatch):
     host = "codex"
     change(host)
-    bump(monkeypatch, generation=2)
+    bump(monkeypatch, generation=3)
     change(host)
     change(host, "rollback")
     assert call(host)["paused"] and call(host)["status"] == "review_required"
@@ -352,7 +370,7 @@ def test_automatic_requires_compatible_and_pristine_native_host(host, monkeypatc
     change(host)
     before = target(host).read_bytes()
     with monkeypatch.context() as patch:
-        bump(patch, generation=2)
+        bump(patch, generation=3)
         assert call(host)["status"] == auto(host)["status"] == "review_required"
         assert target(host).read_bytes() == before
     bump(monkeypatch)
@@ -368,7 +386,7 @@ def test_automatic_requires_compatible_and_pristine_native_host(host, monkeypatc
     assert call(host)["status"] == "conflict"
 
 
-@pytest.mark.parametrize("v", ["0.3.0", "0.3.1"])
+@pytest.mark.parametrize("v", ["0.3.1", daily.DAILY_VERSION])
 def test_no_downgrade_or_same_version_different_bytes(monkeypatch, v):
     change("codex")
     bump(monkeypatch, version=v)
@@ -396,7 +414,7 @@ def test_edited_shared_document_retains_only_original_range(monkeypatch):
     file.write_text("Unrelated first line.\n" + manual + "Unrelated last line.\n")
     change("claude", adopt=True)
     file.write_text(file.read_text().replace("last line", "new text"))
-    bump(monkeypatch, generation=2)
+    bump(monkeypatch, generation=3)
     assert "Updated guidance." in call("claude")["change"]
     assert change("claude")["status"] == "applied"
     assert "Unrelated" not in receipt("claude").read_text()

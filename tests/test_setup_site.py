@@ -450,7 +450,17 @@ def test_one_source_for_six_client_fields_and_offline_guide(site, tmp_path):
                     "主聊和新旁聊" if zh else "main chat and a new side chat"
                 ) in card
                 tools = fields[-1]
-                for name in ("project.append", "save_memory", "recall_memory"):
+                assert (
+                    "topic, before_id" in tools
+                    and "commit, repository_id, occurred_at" in tools
+                )
+                for name in (
+                    "project.append",
+                    "project.context",
+                    "project.search",
+                    "save_memory",
+                    "recall_memory",
+                ):
                     schema = entry.TOOLS[name][1]
                     signature = tools.split(name.replace(".", "_") + "(")[1].split(")")[
                         0

@@ -83,7 +83,7 @@ TOOLS = {
         True,
     ),
     "project.context": (
-        "读取目标、阶段、已确认决定和按发生时间整理的记录。按 topic 精确定位事项，before_id 续读更早记录。提议不等于批准。",
+        "读取目标、阶段、已确认决定和按发生时间整理的记录。按 topic 精确定位事项，before_id 续读更早记录。提议不等于批准。can_append 只代表权限，另核对本端追加工具是否支持 mode。",
         obj(HISTORY, ["project_id"]),
         True,
     ),
@@ -99,7 +99,7 @@ TOOLS = {
     ),
     "project.append": (
         (
-            "追加可共享的项目摘要。本人要求用 requested，主动或补漏用 automatic，点名回溯用 backfill 并传发生时间。"
+            "交付前核对本轮项目增量，无提交的具体提案也保留各项内容及状态。拒记时停止。mode 必填，主动记录须开启且可追加，用 automatic。本人明确要求用 requested，点名回溯用 backfill 并传发生时间。"
             "手动提供提交 SHA 时须带已绑定的 repository_id。Hook 补漏原样提交给定的 idempotency_key、commit、occurred_at，由服务端解析仓库。不可代替用户批准。重试沿用原键。"
         ),
         obj(

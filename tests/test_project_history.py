@@ -7,6 +7,7 @@ from functools import partial
 import pytest
 from test_agent_setup import commit, git
 from test_hub import rpc
+from test_personal_services import mcp
 from test_web_console import Browser, web_domain
 
 from personal_open_platform.hub import (
@@ -281,6 +282,137 @@ def test_hook_checks_console_and_matches_server_receipts(domain):
     assert not b("project_context", {"project_id": pid})["can_append"]
     assert not b("project_context", {"project_id": pid})["proactive"]
     assert append(a, pid, key, **data)["error"] == "forbidden"
+
+
+def test_project_tool_schema_and_stale_client(domain):
+    """An old tool catalog can still read but cannot imply a write mode."""
+    me = Browser(domain).login("catalog", domain.admin.invite())
+    _, key = me.key("A")
+    a = partial(rpc, domain.http, key)
+    pid = register(a, REPO, "one")["project_id"]
+    auto(me, True)
+    b = connect(domain, me, "B")
+
+    def schemas():
+        tools = mcp(domain.http, domain.path, key).json()["result"]["tools"]
+        return {t["name"]: t["inputSchema"] for t in tools}
+
+    catalog = schemas()
+    for name in ("project_context", "project_search"):
+        assert {"topic", "before_id"} <= catalog[name]["properties"].keys()
+    schema = catalog["project_append"]
+    old = {
+        "project_id": pid,
+        "idempotency_key": "plan",
+        "kind": "proposal",
+        "text": "展览计划",
+    }
+    assert set(schema["required"]) == {*old, "mode"}
+    assert {"topic", "occurred_at", "commit"} <= schema["properties"].keys()
+    assert set(schema["properties"]["mode"]["enum"]) == {
+        "automatic",
+        "requested",
+        "backfill",
+    }
+    scope = {"project_id": pid}
+    assert a("project_context", scope)["can_append"]
+    assert a("project_append", old)["error"] == "missing_project_append_mode"
+    assert not b("project_context", scope)["recent_records"]
+
+    current = {**old, "mode": "automatic"}
+    auto(me, False)
+    assert a("project_append", current)["error"] == "proactive_disabled"
+    assert not b("project_context", scope)["recent_records"]
+    saved = append(a, pid, "explicit", mode="requested", text="本人要求保存展览地址")
+    auto(me, True)
+    configure(me, kind="project", target=pid, rights=sorted(accounts.READ_PROJECT))
+    assert "project_append" not in schemas()
+    assert (
+        a("project_append", {**current, "idempotency_key": "later"})["error"]
+        == "read_only"
+    )
+    [hit] = a("project_search", {**scope, "query": "展览"})["records"]
+    assert hit["id"] == saved["record_id"] and hit["mode"] == "requested"
+
+
+def test_discussion_handoff_without_commits(domain):
+    """Two synthetic clients explicitly supply the plan and later changes."""
+    me = Browser(domain).login("planning", domain.admin.invite())
+    a, b = (connect(domain, me, name) for name in ("A", "B"))
+    pid = register(a, REPO, "one")["project_id"]
+    auto(me, True)
+    scope = {"project_id": pid, "topic": "展览计划"}
+    record = partial(append, pid=pid, topic=scope["topic"], mode="automatic")
+    plan = ["一 城市筛选", "二 日期筛选", "三 地图", "四 收藏", "五 订阅", "六 导出"]
+
+    # Simulate a lost reply. Check the original event before replaying the same payload.
+    first = {"idem": "start", "kind": "proposal", "text": plan[0]}
+    record(a, **first)
+    [found] = a("project_search", {**scope, "query": plan[0]})["records"]
+    receipt = record(a, **first)
+    assert receipt["status"] == "recorded" and receipt["record_id"] == found["id"]
+    conflict = record(a, **dict(first, text="另一份初稿"))
+    assert conflict["error"] == "idempotency_conflict"
+    record(a, idem="remaining", kind="proposal", text="\n".join(plan[1:]))
+    initial = b("project_context", scope)
+    rows = initial["recent_records"]
+    assert all(r["kind"] == "proposal" and r["mode"] == "automatic" for r in rows)
+    assert [line for r in reversed(rows) for line in r["text"].splitlines()] == plan
+    assert not initial["history"]["page"]["commits"]
+    assert not initial["current_decisions"]
+
+    record(a, idem="merge", text="本人要求合并前两项，其余四项待定", reason="未知")
+    merged = b("project_context", scope)["recent_records"]
+    assert merged[1:] == rows and merged[0]["reason"] == "未知"
+    assert merged[0]["text"] == "本人要求合并前两项，其余四项待定"
+    record(b, idem="reject", text="本人否决订阅", reason="不发送提醒")
+    [rejection] = a("project_search", {**scope, "query": "否决"})["records"]
+    assert rejection["reason"] == "不发送提醒" and rejection["kind"] == "observation"
+    correction = record(
+        b,
+        idem="clarify",
+        kind="correction",
+        corrects=rejection["id"],
+        text="更正理由为维护人手不足，仍否决订阅",
+    )
+    original = a("project_read", {"project_id": pid, "record_id": rejection["id"]})
+    assert original["reason"] == "不发送提醒"
+    assert original["corrections"] == [correction["record_id"]]
+    amended = a(
+        "project_read", {"project_id": pid, "record_id": correction["record_id"]}
+    )
+    assert amended["text"] == "更正理由为维护人手不足，仍否决订阅"
+
+    with ThreadPoolExecutor(2) as pool:
+        alternatives = [
+            pool.submit(record, client, idem="map", kind="proposal", text=text)
+            for client, text in ((a, "地图优先"), (b, "地图延后"))
+        ]
+    view = a("project_context", scope)
+    proposals = view["recent_records"][:2]
+    assert {r["id"] for r in proposals} == {
+        f.result()["record_id"] for f in alternatives
+    }
+    assert {r["text"] for r in proposals} == {"地图优先", "地图延后"}
+    assert not view["current_decisions"]
+
+
+def test_search_for_prior_proposal_beyond_first_page(domain):
+    me = Browser(domain).login("paging", domain.admin.invite())
+    a, b = (connect(domain, me, name) for name in ("A", "B"))
+    pid = register(a, REPO, "one")["project_id"]
+    auto(me, True)
+    query = {"project_id": pid, "topic": "展览", "query": "初稿"}
+    proposal = partial(append, a, pid, mode="automatic", topic="展览", kind="proposal")
+    original = "初稿\n1.0 搜索\n2.0 列表\n3.0 详情\n4.0 日历\n5.0 收藏\n6.0 分享"
+    ids = [proposal("plan", text=original)["record_id"]]
+    ids.extend(proposal(str(i), text=f"初稿 备选 {i}")["record_id"] for i in range(55))
+    first = b("project_search", query)
+    assert len(first["records"]) == 50 and first["before_id"] == ids[6]
+    last = b("project_search", {**query, "before_id": first["before_id"]})
+    assert last["before_id"] is None
+    assert [r["id"] for r in first["records"] + last["records"]] == list(reversed(ids))
+    assert last["records"][-1]["text"] == original
 
 
 def test_local_git_hook_to_mcp_to_other_client(domain, tmp_path, monkeypatch):
