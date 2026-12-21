@@ -3,8 +3,10 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from unittest.mock import patch
 
 import pytest
+from mcp.server.streamable_http import StreamableHTTPServerTransport
 from test_agent_setup import commit, git
 from test_hub import rpc
 from test_personal_services import mcp
@@ -19,6 +21,7 @@ from personal_open_platform.hub import (
     projects,
 )
 from personal_open_platform.hub.agent_setup import event
+from personal_open_platform.hub.entry import TOOLS
 from personal_open_platform.hub.store import digest, now
 
 REPO = "git:" + digest("example/catalog")
@@ -323,6 +326,13 @@ def test_project_tool_schema_and_stale_client(domain):
         return {t["name"]: t for t in tools}
 
     catalog = tools_by_name()
+    for tool in ("project.context", "project.append"):
+        alias = catalog[tool.replace(".", "_")]
+        assert (
+            alias["description"],
+            alias["inputSchema"],
+            alias["annotations"]["readOnlyHint"],
+        ) == TOOLS[tool]
     for name in ("project_list", "project_context"):
         assert catalog[name]["annotations"]["readOnlyHint"] is True
     listing = catalog["project_list"]["description"]
@@ -339,6 +349,15 @@ def test_project_tool_schema_and_stale_client(domain):
         "本人已允许",
         "提案不等于批准",
         "无提交也在交付前查重",
+        "首答和可记录的摘要复用同一份条目",
+        "跨项范围限制",
+        "保留共同约束",
+        "本次解读",
+        "未见批准只说记录中未见",
+        "不跨项补义",
+        "不能凭 actor、连接名或来源标记认定作者",
+        "作者未核实",
+        "不自称写过",
         "拒记、只读或纯复述时不主动追加",
         "写工具可见不代表目标项目可写",
         "不授予权限或替代本人同意",
@@ -352,6 +371,30 @@ def test_project_tool_schema_and_stale_client(domain):
         properties = catalog[name]["inputSchema"]["properties"]
         assert {"topic", "before_id"} <= properties.keys()
     assert catalog["project_append"]["annotations"]["readOnlyHint"] is False
+    description = catalog["project_append"]["description"]
+    for term in (
+        "版本、主题、交付范围和提议状态",
+        "暂不做什么",
+        "里程碑和关键理由单列一次",
+        "写全对象名称及限定词",
+        "text 和首答复用同一份条目",
+        "操作",
+        "交付形式",
+        "数量",
+        "适用条件",
+        "多了要求",
+        "只按原规则补确定的缺项",
+        "不删减首答",
+        "不传对话原文或敏感信息",
+        "拒记时停止",
+        "内部错误或回执不明时不重发",
+        "查上下文或检索",
+        "按号核对内容和状态",
+        "查空或仍不明就告知待核对",
+        "status=recorded 且 record_id 非空",
+        "原连接、原键和原参数",
+    ):
+        assert term in description
     schema = catalog["project_append"]["inputSchema"]
     old = {
         "project_id": pid,
@@ -385,6 +428,73 @@ def test_project_tool_schema_and_stale_client(domain):
     )
     [hit] = a("project_search", {**scope, "query": "展览"})["records"]
     assert hit["id"] == saved["record_id"] and hit["mode"] == "requested"
+
+
+@pytest.mark.parametrize("tool", ["project_list", "project_search", "project_append"])
+@pytest.mark.parametrize("fault", ["dispatch", "audit", "response"])
+def test_project_internal_error_does_not_identify_write_outcome(domain, tool, fault):
+    """Check actual state from another connection before any possible replay."""
+    me = Browser(domain).login("reply", domain.admin.invite())
+    key = me.key("writer")[1]
+    writer = partial(rpc, domain.http, key)
+    reader = connect(domain, me, "reader")
+    pid = writer("project_create", {"title": "排版", "idempotency_key": "one"})[
+        "project_id"
+    ]
+    auto(me, True)
+    scope = {"project_id": pid}
+    excerpt = "校样支持按装订边切换双页预览"
+    query = {**scope, "query": excerpt}
+    args = {
+        "project_list": {},
+        "project_search": query,
+        "project_append": {
+            **scope,
+            "idempotency_key": "spread",
+            "text": excerpt,
+            "mode": "automatic",
+            "kind": "proposal",
+        },
+    }[tool]
+    # Audit and JSON encoding follow the project transaction. The response
+    # injection uses MCP 1.30.0 internals. Keep this patch in one test process.
+    target = {
+        "dispatch": (projects, "project_call"),
+        "audit": (domain.hub, "audit"),
+        "response": (StreamableHTTPServerTransport, "_create_json_response"),
+    }[fault]
+    with patch.object(*target, side_effect=RuntimeError("private_marker")) as failure:
+        reply = mcp(
+            domain.http,
+            domain.path,
+            key,
+            "tools/call",
+            {"name": tool, "arguments": args},
+        )
+    failure.assert_called_once()
+    assert "private_marker" not in reply.text
+    message = reply.json()
+    if fault == "response":
+        assert reply.status_code == 500
+        assert message["error"]["code"] == -32603 and "result" not in message
+    else:
+        assert reply.status_code == 200
+        result = message["result"]
+        assert result["isError"]
+        error = result["structuredContent"]
+        assert error["error"] == "internal_error" and error["request_id"]
+        assert "record_id" not in error and "status" not in error
+
+    recent = reader("project_context", scope)["recent_records"]
+    if tool != "project_append" or fault == "dispatch":
+        assert not recent
+        return
+    [one] = recent
+    [hit] = writer("project_search", query)["records"]
+    assert one["id"] == hit["id"]
+    record = reader("project_read", {**scope, "record_id": hit["id"]})
+    assert record["text"] == excerpt and record["kind"] == "proposal"
+    assert record["mode"] == "automatic" and not record["approvals"]
 
 
 @pytest.mark.parametrize("bound", [True, False])

@@ -417,7 +417,19 @@ def test_one_source_for_six_client_fields_and_offline_guide(site, tmp_path):
         ).text
         guide = web.get("/install.md" if zh else "/install.en.md").text
         for text in (guide, readme) if zh else (guide,):
-            assert all(k in text for k in ("request_id", "recorded", "record_id"))
+            for marker in (
+                "-32603",
+                "internal_error",
+                "HTTP",
+                "request_id",
+                "status=recorded",
+                "record_id",
+            ):
+                assert marker in text
+            assert ("候选记录号" if zh else "find candidates") in text
+            assert ("查空仍待核对" if zh else "remain inconclusive") in text
+            assert ("标明未知" if zh else "as unknown") in text
+            assert ("不换连接" if zh else "Do not switch connections") in text
             assert ("客户端审批" if zh else "client approval") in text
             assert ("主动开关" if zh else "proactive recording settings") in text
             assert ("不得代批或降低审批要求" if zh else "Never approve on") in text
