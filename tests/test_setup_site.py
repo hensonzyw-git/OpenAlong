@@ -416,6 +416,12 @@ def test_one_source_for_six_client_fields_and_offline_guide(site, tmp_path):
             "/install?lang=" + ("zh" if zh else "en"), follow_redirects=True
         ).text
         guide = web.get("/install.md" if zh else "/install.en.md").text
+        for text in (guide, readme) if zh else (guide,):
+            assert all(k in text for k in ("request_id", "recorded", "record_id"))
+            assert ("客户端审批" if zh else "client approval") in text
+            assert ("主动开关" if zh else "proactive recording settings") in text
+            assert ("不得代批或降低审批要求" if zh else "Never approve on") in text
+            assert ("不重发" if zh else "or resend") in text
         for text in (readme, guide, unescape(html)):
             assert site.resource in text and ROOT in text
             assert daily_rules.DAILY_VERSION in text

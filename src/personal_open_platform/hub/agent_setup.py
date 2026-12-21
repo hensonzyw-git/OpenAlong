@@ -29,7 +29,7 @@ if __package__:
     from . import daily_rules
     from . import plugin_update as updates
 
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 WEB = ""
 ROOT_PEM = ""
 CONNECTOR_SHA256 = ""

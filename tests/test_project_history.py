@@ -8,12 +8,13 @@ import pytest
 from test_agent_setup import commit, git
 from test_hub import rpc
 from test_personal_services import mcp
-from test_web_console import Browser, web_domain
+from test_web_console import Browser, listed, web_domain
 
 from personal_open_platform.hub import (
     account_policy,
     accounts,
     agent_setup,
+    diagnostics,
     project_index,
     projects,
 )
@@ -284,6 +285,30 @@ def test_hook_checks_console_and_matches_server_receipts(domain):
     assert append(a, pid, key, **data)["error"] == "forbidden"
 
 
+def test_named_projects_keep_separate_permissions(domain):
+    me = Browser(domain).login("names", domain.admin.invite())
+    _, key = me.key("A")
+    a = partial(rpc, domain.http, key)
+    auto(me, True)
+    title = "展览目录"
+    target, other = (
+        a("project_create", {"title": title, "idempotency_key": k})["project_id"]
+        for k in ("one", "two")
+    )
+    configure(me, kind="project", target=target, rights=sorted(accounts.READ_PROJECT))
+    assert "project_append" in listed(domain, key)
+    index = a("project_list", {})
+    assert index["proactive"]
+    matches = [p for p in index["projects"] if p["title"] == title]
+    assert all(not p["bindings"] for p in matches)
+    assert {p["id"]: p["can_append"] for p in matches} == {target: False, other: True}
+    view = a("project_context", {"project_id": target})
+    assert not view["proactive"] and not view["can_append"]
+    assert append(a, target, "blocked", mode="automatic")["error"] == "forbidden"
+    for pid in (target, other):
+        assert not a("project_context", {"project_id": pid})["recent_records"]
+
+
 def test_project_tool_schema_and_stale_client(domain):
     """An old tool catalog can still read but cannot imply a write mode."""
     me = Browser(domain).login("catalog", domain.admin.invite())
@@ -293,14 +318,41 @@ def test_project_tool_schema_and_stale_client(domain):
     auto(me, True)
     b = connect(domain, me, "B")
 
-    def schemas():
+    def tools_by_name():
         tools = mcp(domain.http, domain.path, key).json()["result"]["tools"]
-        return {t["name"]: t["inputSchema"] for t in tools}
+        return {t["name"]: t for t in tools}
 
-    catalog = schemas()
+    catalog = tools_by_name()
+    for name in ("project_list", "project_context"):
+        assert catalog[name]["annotations"]["readOnlyHint"] is True
+    listing = catalog["project_list"]["description"]
+    for term in (
+        "完整 repository_id",
+        "无仓库",
+        "本人明确点名且唯一",
+        "重名",
+        "绑定冲突",
+    ):
+        assert term in listing
+    context = catalog["project_context"]["description"]
+    for term in (
+        "本人已允许",
+        "提案不等于批准",
+        "无提交也在交付前查重",
+        "拒记、只读或纯复述时不主动追加",
+        "写工具可见不代表目标项目可写",
+        "不授予权限或替代本人同意",
+        "proactive",
+        "can_append",
+        "mode=automatic",
+        "客户端审批",
+    ):
+        assert term in context
     for name in ("project_context", "project_search"):
-        assert {"topic", "before_id"} <= catalog[name]["properties"].keys()
-    schema = catalog["project_append"]
+        properties = catalog[name]["inputSchema"]["properties"]
+        assert {"topic", "before_id"} <= properties.keys()
+    assert catalog["project_append"]["annotations"]["readOnlyHint"] is False
+    schema = catalog["project_append"]["inputSchema"]
     old = {
         "project_id": pid,
         "idempotency_key": "plan",
@@ -326,7 +378,7 @@ def test_project_tool_schema_and_stale_client(domain):
     saved = append(a, pid, "explicit", mode="requested", text="本人要求保存展览地址")
     auto(me, True)
     configure(me, kind="project", target=pid, rights=sorted(accounts.READ_PROJECT))
-    assert "project_append" not in schemas()
+    assert "project_append" not in tools_by_name()
     assert (
         a("project_append", {**current, "idempotency_key": "later"})["error"]
         == "read_only"
@@ -335,22 +387,41 @@ def test_project_tool_schema_and_stale_client(domain):
     assert hit["id"] == saved["record_id"] and hit["mode"] == "requested"
 
 
-def test_discussion_handoff_without_commits(domain):
+@pytest.mark.parametrize("bound", [True, False])
+def test_discussion_handoff_without_commits(domain, bound):
     """Two synthetic clients explicitly supply the plan and later changes."""
     me = Browser(domain).login("planning", domain.admin.invite())
     a, b = (connect(domain, me, name) for name in ("A", "B"))
-    pid = register(a, REPO, "one")["project_id"]
+    project = {"title": "展览目录", "idempotency_key": "one"}
+    if bound:
+        project["repository_id"] = REPO
+    pid = a("project_create", project)["project_id"]
     auto(me, True)
+    [target] = b("project_list", {})["projects"]
+    assert target["id"] == pid and target["title"] == project["title"]
+    assert [r["repository_id"] for r in target["bindings"]] == ([REPO] if bound else [])
     scope = {"project_id": pid, "topic": "展览计划"}
     record = partial(append, pid=pid, topic=scope["topic"], mode="automatic")
     plan = ["一 城市筛选", "二 日期筛选", "三 地图", "四 收藏", "五 订阅", "六 导出"]
 
     # Simulate a lost reply. Check the original event before replaying the same payload.
     first = {"idem": "start", "kind": "proposal", "text": plan[0]}
-    record(a, **first)
+    original_receipt = record(a, **first)
     [found] = a("project_search", {**scope, "query": plan[0]})["records"]
     receipt = record(a, **first)
-    assert receipt["status"] == "recorded" and receipt["record_id"] == found["id"]
+    assert original_receipt["status"] == receipt["status"] == "recorded"
+    assert original_receipt["record_id"] == receipt["record_id"] == found["id"]
+    requests = {original_receipt["request_id"], receipt["request_id"]}
+    assert len(requests) == 2 and found["id"] not in requests
+    rows = {r["request_id"]: r for r in diagnostics.personal(domain.hub, me.owner)}
+    for request in requests:
+        row = rows[request]
+        assert row["operation"] == "project.append" and row["result"] == "ok"
+        assert all(value not in str(row) for value in (pid, found["id"], plan[0]))
+    read = b("project_read", {"project_id": pid, "record_id": receipt["record_id"]})
+    assert read["id"] == found["id"] and read["text"] == plan[0]
+    assert read["kind"] == "proposal" and read["mode"] == "automatic"
+    assert not read["approvals"]
     conflict = record(a, **dict(first, text="另一份初稿"))
     assert conflict["error"] == "idempotency_conflict"
     record(a, idem="remaining", kind="proposal", text="\n".join(plan[1:]))
