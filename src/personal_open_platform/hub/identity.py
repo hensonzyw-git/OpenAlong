@@ -120,38 +120,44 @@ class RoleView:
             400,
         )
         self.dsn = dsn
-        self.query = sql.SQL(
-            "SELECT suspended, scopes FROM {}.read_member(%s) WHERE resource=%s"
+        source = sql.SQL(
+            "{}.read_member(%s) WHERE resource=%s"
             if multi
-            else "SELECT suspended, scopes FROM {}.account WHERE subject=%s AND resource=%s"
+            else "{}.account WHERE subject=%s AND resource=%s"
         ).format(sql.Identifier(schema))
+        # Even a column grant can expose identity data outside the fixed view.
+        # Guard the scalar lookup in the same snapshot. No match yields NULL,
+        # multiple matches raise a cardinality error, and neither revokes a user.
+        self.query = sql.SQL("""
+            SELECT CASE WHEN NOT pg_is_in_recovery() AND NOT EXISTS (
+                SELECT 1 FROM unnest(ARRAY[
+                    'public.tenants','public.resources','public.users',
+                    'public.users_roles','public.roles_scopes','public.scopes'
+                ]) AS base
+                WHERE has_any_column_privilege(
+                    current_user,base,'SELECT,INSERT,UPDATE,REFERENCES')
+                OR has_table_privilege(current_user,base,'DELETE,TRUNCATE,TRIGGER')
+            ) THEN (SELECT ROW(suspended, scopes) FROM {}) END
+        """).format(source)
 
     def __call__(self, subject, resource):
         try:
             with psycopg.connect(
                 self.dsn,
+                autocommit=True,
                 connect_timeout=4,
                 options="-c statement_timeout=4000 -c default_transaction_read_only=on",
             ) as conn:
-                # Even a column grant can expose identity data outside the fixed view.
-                unsafe = conn.execute("""
-                    SELECT pg_is_in_recovery() OR EXISTS (
-                        SELECT 1 FROM unnest(ARRAY[
-                            'public.tenants','public.resources','public.users',
-                            'public.users_roles','public.roles_scopes','public.scopes'
-                        ]) AS base
-                        WHERE has_any_column_privilege(
-                            current_user,base,'SELECT,INSERT,UPDATE,REFERENCES')
-                        OR has_table_privilege(current_user,base,'DELETE,TRUNCATE,TRIGGER')
-                    )
-                """).fetchone()[0]
-                if unsafe:
-                    raise Fault("temporarily_unavailable", 503)
-                rows = conn.execute(self.query, (subject, resource)).fetchall()
-                # A missing user is an explicit disabled row. No row means the
-                # tenant, resource or read path was not verified. Never revoke on that.
-                require(len(rows) == 1, "temporarily_unavailable", 503)
-                disabled, scopes = rows[0]
+                # Binary records retain the boolean and text[] field types.
+                row = conn.execute(
+                    self.query, (subject, resource), binary=True
+                ).fetchone()[0]
+                require(
+                    isinstance(row, tuple) and len(row) == 2,
+                    "temporarily_unavailable",
+                    503,
+                )
+                disabled, scopes = row
                 require(
                     type(disabled) is bool
                     and isinstance(scopes, list)

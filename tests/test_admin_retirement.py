@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from test_semantic_flow import OWNER, Flow
 
-from personal_open_platform.hub import admin, cli, diagnostics, website
+from personal_open_platform.hub import admin, cli, diagnostics, semantic, website
 from personal_open_platform.hub.store import uid
 
 ORIGIN = "http://127.0.0.1:8021"
@@ -206,15 +206,14 @@ def test_export_whitelist_trace_filters_and_read_only_preflight(
     tmp_path, monkeypatch, capsys
 ):
     f = Flow(tmp_path)
+    # Project the task inside the live diagnostic window on its first write.
+    # Rewriting started afterwards would leave the original projection index time.
+    f.now = int(time.time()) - semantic.WEEK
     ids = [f.save("周报开头", "先报结论")]
     f.approve(ids=ids)
     f.drain(weeks=1)
     (task,) = f.tasks()
     hub = f.hub
-    # The model fixture advances its own synthetic clock by a week. This
-    # export must fit the diagnostic window of the running Hub instead.
-    with hub.db(True) as db:
-        db.execute("UPDATE model_tasks SET started=unixepoch()")
     hid, _ = hub.connect(OWNER, "test host")
     host = SimpleNamespace(id=hid, owner=OWNER)
     request = uid()
@@ -257,6 +256,7 @@ def test_export_whitelist_trace_filters_and_read_only_preflight(
             assert secret not in output
         (row,) = invoke("--action", "memory.weekly")
         assert row["request_id"] == task["id"]
+        assert row["time"] == task["started"] == f.now
         assert row["cost_micro_cny"] == task["cost"] > 0
         assert row["stage"] == "done" and row["billing"] == "recorded"
         assert row["elapsed_ms"] >= 0 and row["comparisons"] == 1

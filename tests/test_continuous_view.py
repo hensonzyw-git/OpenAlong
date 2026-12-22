@@ -2,6 +2,8 @@
 
 import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from itertools import repeat
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -59,17 +61,10 @@ def cluster(monkeypatch):
             run("pg_ctl", "-D", data, "-m", "fast", "-w", "stop")
 
 
-@pytest.mark.parametrize("multi", [False, True])
-def test_tenant_policy_minimal_grants_and_authoritative_absence(cluster, multi):
+@pytest.fixture()
+def tenant_db(cluster):
     root, run = cluster
     dsn = f"host={root} dbname=postgres"
-    reader = RoleView(dsn + " user=reader", "limited", multi=multi)
-
-    def unavailable():
-        with pytest.raises(Fault) as exc:
-            reader("one", RESOURCE)
-        assert exc.value.status == 503
-
     with psycopg.connect(dsn + " user=operator", autocommit=True) as db:
         db.execute("""
             CREATE ROLE tenant;
@@ -96,54 +91,110 @@ def test_tenant_policy_minimal_grants_and_authoritative_absence(cluster, multi):
             "INSERT INTO resources VALUES ('a','hub',%s),('b','hub',%s)",
             (RESOURCE, RESOURCE),
         )
+        yield db, dsn, run
 
-        def install():
-            run(
-                "psql",
-                "-X",
-                "--dbname",
-                dsn + " user=operator",
-                "--set=schema_name=limited",
-                "--set=reader=reader",
-                "--set=tenant=a",
-                "--set=subject=one",
-                f"--set=resource={RESOURCE}",
-                "-f",
-                TEMPLATE.with_name("continuous_members_view.sql")
-                if multi
-                else TEMPLATE,
-            )
 
-        # NOINHERIT still permits SET ROLE. Refuse that reader before creating objects.
-        db.execute("GRANT tenant TO reader")
-        with pytest.raises(subprocess.CalledProcessError):
-            install()
-        db.execute("REVOKE tenant FROM reader")
+def assert_unavailable(reader):
+    with pytest.raises(Fault) as exc:
+        reader("one", RESOURCE)
+    assert exc.value.status == 503 and exc.value.code == "temporarily_unavailable"
+
+
+def test_malformed_role_record_never_signals_suspension(tenant_db):
+    db, dsn, _ = tenant_db
+    reader = RoleView(dsn + " user=reader", "limited")
+    db.execute("""
+        CREATE SCHEMA limited;
+        CREATE TABLE limited.account(subject text, resource text, suspended bool, scopes text[]);
+        GRANT USAGE ON SCHEMA limited TO reader;
+        GRANT SELECT ON limited.account TO reader;
+    """)
+    db.execute(
+        "INSERT INTO limited.account VALUES ('one', %s, true, '{}')", (RESOURCE,)
+    )
+    assert reader("one", RESOURCE) is None
+
+    for suspended, scopes in [
+        (None, None),
+        (None, []),
+        (True, None),
+        (False, None),
+        (True, ["platform.use", None]),
+    ]:
+        db.execute(
+            "UPDATE limited.account SET suspended=%s, scopes=%s", (suspended, scopes)
+        )
+        assert_unavailable(reader)
+    db.execute("ALTER TABLE limited.account ALTER scopes TYPE int[] USING ARRAY[1]")
+    assert_unavailable(reader)
+
+
+@pytest.mark.parametrize("multi", [False, True])
+def test_tenant_policy_minimal_grants_and_authoritative_absence(tenant_db, multi):
+    db, dsn, run = tenant_db
+    reader = RoleView(dsn + " user=reader", "limited", multi=multi)
+
+    def install():
+        run(
+            "psql",
+            "-X",
+            "--dbname",
+            dsn + " user=operator",
+            "--set=schema_name=limited",
+            "--set=reader=reader",
+            "--set=tenant=a",
+            "--set=subject=one",
+            f"--set=resource={RESOURCE}",
+            "-f",
+            TEMPLATE.with_name("continuous_members_view.sql") if multi else TEMPLATE,
+        )
+
+    # NOINHERIT still permits SET ROLE. Refuse that reader before creating objects.
+    db.execute("GRANT tenant TO reader")
+    with pytest.raises(subprocess.CalledProcessError):
         install()
-        assert reader("one", RESOURCE) == ["platform.use"]
-        with psycopg.connect(dsn + " user=reader", autocommit=True) as limited:
-            assert limited.execute(
-                "SELECT subject,resource FROM limited.read_member('one')"
-                if multi
-                else "SELECT subject,resource FROM limited.account"
-            ).fetchall() == [("one", RESOURCE)]
-            with pytest.raises(psycopg.errors.InsufficientPrivilege):
-                limited.execute("SELECT * FROM users")
-            with pytest.raises(psycopg.errors.InsufficientPrivilege):
-                limited.execute("SET ROLE tenant")
-        if multi:
-            db.execute("INSERT INTO users VALUES ('a','two',false,false)")
-            assert reader("two", RESOURCE) == []
-            assert reader("nobody", RESOURCE) is None
-            assert reader("one", RESOURCE) == ["platform.use"]
-        db.execute("GRANT SELECT (role_id) ON users_roles TO reader")
-        unavailable()
-        db.execute("REVOKE SELECT (role_id) ON users_roles FROM reader")
-        db.execute("DELETE FROM users_roles")
-        assert reader("one", RESOURCE) == []
-        db.execute("UPDATE users SET is_suspended=true WHERE tenant_id='a'")
-        assert reader("one", RESOURCE) is None
-        db.execute("DELETE FROM users WHERE tenant_id='a'")
-        assert reader("one", RESOURCE) is None
-        db.execute("DELETE FROM resources WHERE tenant_id='a'")
-        unavailable()
+    db.execute("REVOKE tenant FROM reader")
+    install()
+    assert reader("one", RESOURCE) == ["platform.use"]
+    with psycopg.connect(dsn + " user=reader", autocommit=True) as limited:
+        assert limited.execute(
+            "SELECT subject,resource FROM limited.read_member('one')"
+            if multi
+            else "SELECT subject,resource FROM limited.account"
+        ).fetchall() == [("one", RESOURCE)]
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            limited.execute("SELECT * FROM users")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            limited.execute("SET ROLE tenant")
+    if multi:
+        db.execute("INSERT INTO users VALUES ('a','two',false,false)")
+        subjects = ["one", "two", "nobody", "one"]
+        with ThreadPoolExecutor(4) as pool:
+            assert list(pool.map(reader, subjects, repeat(RESOURCE))) == [
+                ["platform.use"],
+                [],
+                None,
+                ["platform.use"],
+            ]
+    # An ambiguous match must not revoke the account, even if one row is disabled.
+    db.execute("INSERT INTO users VALUES ('a','one',true,false)")
+    assert_unavailable(reader)
+    db.execute("DELETE FROM users WHERE is_suspended")
+    db.execute("GRANT SELECT (role_id) ON users_roles TO reader")
+    assert_unavailable(reader)
+    db.execute("REVOKE SELECT (role_id) ON users_roles FROM reader")
+    db.execute("GRANT DELETE ON users TO reader")
+    assert_unavailable(reader)
+    db.execute("REVOKE DELETE ON users FROM reader")
+    db.execute("UPDATE users_roles SET role_id='replacement'")
+    db.execute("INSERT INTO roles_scopes VALUES ('a','replacement','alt')")
+    db.execute("INSERT INTO scopes VALUES ('a','alt','hub','project.append')")
+    assert reader("one", RESOURCE) == ["project.append"]
+    db.execute("DELETE FROM users_roles")
+    assert reader("one", RESOURCE) == []
+    db.execute("UPDATE users SET is_suspended=true WHERE tenant_id='a'")
+    assert reader("one", RESOURCE) is None
+    db.execute("DELETE FROM users WHERE tenant_id='a'")
+    assert reader("one", RESOURCE) is None
+    db.execute("DELETE FROM resources WHERE tenant_id='a'")
+    assert_unavailable(reader)

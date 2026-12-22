@@ -3,6 +3,7 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from threading import Barrier
 from unittest.mock import patch
 
 import pytest
@@ -495,6 +496,48 @@ def test_project_internal_error_does_not_identify_write_outcome(domain, tool, fa
     record = reader("project_read", {**scope, "record_id": hit["id"]})
     assert record["text"] == excerpt and record["kind"] == "proposal"
     assert record["mode"] == "automatic" and not record["approvals"]
+
+
+def test_concurrent_project_handoff_after_refresh(domain):
+    """Synthetic OAuth writer and independent reader over the MCP routes."""
+    me = Browser(domain).login("synthetic", domain.admin.invite())
+    reader = connect(domain, me, "reader")
+    plans = ["展览目录初稿", "海岸步道初稿", "剧场排练初稿"]
+    pids = [
+        reader("project_create", {"title": plan, "idempotency_key": plan})["project_id"]
+        for plan in plans
+    ]
+    auto(me, True)
+    scopes = ["platform.use", "project.append"]
+    domain.sessions.clients["codex"]["scopes"] = scopes
+    session = domain.login(scopes=scopes)
+    domain.refresh(session)
+    writer = partial(domain.use, session)
+    write_start, read_start = Barrier(3, timeout=10), Barrier(4, timeout=10)
+
+    def propose(pid, plan):
+        write_start.wait()
+        reply = append(writer, pid, plan, mode="automatic", kind="proposal", text=plan)
+        assert reply["status"] == "recorded" and reply["record_id"]
+        return reply["record_id"]
+
+    def search(pid, query):
+        read_start.wait()
+        return writer("project_search", {"project_id": pid, "query": query})["records"]
+
+    with ThreadPoolExecutor(4) as pool:
+        ids = list(pool.map(propose, pids, plans))
+        assert len(set(ids)) == 3
+        hits = list(pool.map(search, [*pids, pids[0]], ["初稿"] * 3 + [plans[1]]))
+    assert hits.pop() == []
+    for pid, plan, rid, matches in zip(pids, plans, ids, hits, strict=True):
+        [hit] = matches
+        [recent] = reader("project_context", {"project_id": pid})["recent_records"]
+        record = reader("project_read", {"project_id": pid, "record_id": rid})
+        assert hit["id"] == recent["id"] == record["id"] == rid
+        assert hit["text"] == recent["text"] == record["text"] == plan
+        assert record["kind"] == "proposal" and record["mode"] == "automatic"
+        assert not record["approvals"]
 
 
 @pytest.mark.parametrize("bound", [True, False])
