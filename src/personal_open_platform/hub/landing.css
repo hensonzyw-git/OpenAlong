@@ -29,19 +29,26 @@
 .features svg{display:block;color:var(--green);width:44px;height:44px;stroke-width:2.25}
 .features .accent{stroke:#d87b30;stroke-width:2.6}
 .features h2{font-size:22px;margin:16px 0 8px}
-.features p,.guide p{font-size:16px;color:#52625e;margin:0;line-height:1.8;text-wrap:pretty}
+.features p,.guide p,#changelog p{font-size:16px;color:#52625e;margin:0;line-height:1.8;text-wrap:pretty}
 .guide{background:#eff5f0;border:0;margin:0;padding:52px 0 64px}
-.guide h2{font-size:28px;margin:0;letter-spacing:-.03em}
+.guide h2,#changelog h2{font-size:28px;margin:0;letter-spacing:-.03em}
 .guide a span{margin-left:5px;font-size:18px}
 .guide ol{list-style:none;padding:0;margin:32px 0 0;counter-reset:step}
 .guide li{counter-increment:step}
 .guide h3{font-size:18px;margin:0 0 10px;display:flex;align-items:center;gap:12px}
 .guide h3::before{content:counter(step);font-size:14px;line-height:28px;text-align:center;background:#dceae1;color:#095b45;flex:none;width:28px;border-radius:50%}
+#changelog{padding:52px 0;border:0}
+#changelog .release{display:grid;grid-template-columns:1fr 3fr;gap:var(--column-gap);padding:26px 0}
+#changelog h3{font-size:18px;margin:0}
+#changelog time{font-size:14px;color:var(--muted);font-variant-numeric:tabular-nums}
+#changelog details{margin:0}
+#changelog summary{color:var(--green);padding:16px 0}
+#changelog details .release{border-top:1px solid var(--edge)}
 #back-home{margin:12px 0 0;padding:5px 0}
 #back-home:disabled{opacity:.5;cursor:progress}
 @media(max-width:1050px){
   #landing .bounds{width:88%}
-  .features p,.guide p{font-size:15px}
+  .features p,.guide p,#changelog p{font-size:15px}
 }
 @media(max-width:760px){
   #landing header{min-height:66px}
@@ -62,13 +69,17 @@
   .features>div+div::before{inset:0 0 auto;border:0;border-top:1px solid var(--edge)}
   .features svg{position:absolute;left:0;top:23px;width:37px;height:37px}
   .features h2{margin:0 0 5px;font-size:19px}
-  .guide{padding:32px 0}
+  .guide,#changelog{padding:32px 0}
   .guide-title{flex-wrap:wrap;gap:6px}
-  .guide h2{font-size:22px}
+  .guide h2,#changelog h2{font-size:22px}
   .guide a{font-size:14px}
   .guide ol,.guide li{margin-top:22px}
   .guide h3{font-size:17px;margin-bottom:5px;gap:8px}
   .guide p{padding-left:36px}
+  #changelog .release{grid-template-columns:1fr;gap:8px;padding:20px 0}
+  #changelog .release>div{display:flex;flex-wrap:wrap;gap:2px 12px;align-items:baseline}
+  #changelog h3{font-size:17px}
+  #changelog time{font-size:13px}
 }
 @media(max-width:480px){
   #landing header{width:92%}

@@ -10,7 +10,13 @@ import pytest
 import test_web_console
 from test_web_console import HEAD, ROOT, Browser, extract
 
-from personal_open_platform.hub import accounts, web_signin, website
+from personal_open_platform.hub import (
+    accounts,
+    release_info,
+    setup_site,
+    web_signin,
+    website,
+)
 from personal_open_platform.hub.identity import Logto
 from personal_open_platform.hub.store import Fault, digest
 
@@ -26,6 +32,7 @@ def test_public_landing_and_same_origin_assets(domain):
     web = Browser(domain).http
     home = web.get("/")
     assert home.status_code == 200 and 'id="landing"' in home.text
+    assert 'id="changelog"' not in home.text
     for label in (
         "Personal memory",
         "Project history",
@@ -49,6 +56,96 @@ def test_public_landing_and_same_origin_assets(domain):
     error = web.get("/console/agents")
     assert error.status_code == 401 and "Sign in required" in error.text
     assert 'id="landing"' not in error.text and 'href="/"' in error.text
+
+
+def test_home_changelog_for_guests_and_members(domain, monkeypatch):
+    monkeypatch.setattr(release_info, "PRODUCT_VERSION", "0.3.6")
+    item = {
+        "product": "0.3.6",
+        "issued": 1797955320,
+        "package": "0.3.4",
+        "origin": ROOT,
+        "resource": domain.resource,
+        "notes": "publisher-only",
+        "history": [
+            {"version": f"0.3.{n}", "date": "2026-12-21", "notes": "internal-only"}
+            for n in range(6)
+        ],
+    }
+    assets = {"openalong.py": b"installer", setup_site.BRIDGE: b"bridge"}
+    monkeypatch.setenv("OPENALONG_RELEASE_DIR", "synthetic")
+    monkeypatch.setattr(
+        setup_site, "distribution", lambda _: (item, {"root.pem": b"root"}, assets)
+    )
+    domain.site = website.create_site(
+        domain.hub,
+        domain.endpoints,
+        domain.config,
+        domain.issuer,
+        domain.issuer + "/jwks",
+    )
+    for web in (
+        Browser(domain).http,
+        Browser(domain).login("reader", domain.admin.invite()).http,
+    ):
+        en = web.get("/").text
+        zh = web.get("/?lang=zh", follow_redirects=True).text
+        assert "Changelog" in en and "版本更新记录" not in en
+        assert "版本更新记录" in zh and "Changelog" not in zh
+        assert "plugin 0.3.4, no update is needed" in en
+        assert "已装 0.3.4 插件的用户无需升级" in zh
+        for page in (en, zh):
+            assert "publisher-only" not in page and "internal-only" not in page
+            assert 'datetime="2026-12-22"' in page
+            latest, older = page.split('id="changelog"')[1].split("<details>")
+            assert "OpenAlong 0.3.6" in latest and "OpenAlong 0.3.5" not in latest
+            assert older.count("<time ") == 6
+            assert older.index("OpenAlong 0.3.5") < older.index("OpenAlong 0.3.0")
+            assert (
+                "控制台查看完整更新说明" not in page
+                and "full release notes" not in page
+            )
+
+
+def test_changelog_filters_history_without_changing_the_manifest(monkeypatch):
+    monkeypatch.setattr(release_info, "PRODUCT_VERSION", "0.3.11")
+    release = {
+        "product": "0.3.11",
+        "issued": 1797955320,
+        "package": "0.3.4",
+        "history": [
+            {"version": version, "date": day, "notes": "private"}
+            for version, day in (
+                ("0.3.6", "2026-12-21"),
+                ("0.3.8", "2026-02-30"),
+                ("0.3.9", "20261221"),
+                ("0.3.10", ""),
+                ("0.3.10", "2026-12-22"),
+                ("0.3.10", "2026-12-20"),
+                ("0.3.11", "2026-12-15"),
+                ("0.4.0", "2026-12-21"),
+            )
+        ],
+    }
+    original = json.dumps(release)
+    rows = release_info.public_changelog(release)
+    assert json.dumps(release) == original
+    assert [(r["version"], r["date"]) for r in rows] == [
+        ("0.3.11", "2026-12-22"),
+        ("0.3.10", "2026-12-22"),
+        ("0.3.6", "2026-12-21"),
+    ]
+    assert "full release notes" in rows[0]["en"] and "登录后" in rows[0]["zh"]
+    assert "private" not in str(rows)
+    assert "无需升级" not in rows[-1]["zh"] and "no update" not in rows[-1]["en"]
+    monkeypatch.setattr(release_info, "PRODUCT_VERSION", "0.3.6")
+    assert not release_info.public_changelog(release)
+    release.update(product="0.3.6", package="0.3.5", history=[])
+    single = release_info.public_changelog(release)
+    html = website.render(signed_in=True, changelog=single, zh=True).body.decode()
+    assert (
+        "OpenAlong 0.3.6" in html and "无需升级" not in html and "<details>" not in html
+    )
 
 
 def test_public_language_choice_is_explicit_and_scoped(domain):

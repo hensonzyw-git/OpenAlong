@@ -94,5 +94,26 @@
         </ol>
       </div>
     </section>
+    {% if changelog %}
+    {% macro release_row(item) %}
+    <div class="release">
+      <div>
+        <h3>OpenAlong {{ item.version }}</h3>
+        <time datetime="{{ item.date }}">{{ item.date }} UTC</time>
+      </div>
+      <p>{{ item.zh if zh else item.en }}</p>
+    </div>
+    {% endmacro %}
+    <section class="bounds" id="changelog" aria-labelledby="changelog-title">
+      <h2 id="changelog-title">{{ '版本更新记录' if zh else 'Changelog' }}</h2>
+      {{ release_row(changelog[0]) }}
+      {% if changelog|length > 1 %}
+      <details>
+        <summary>{{ '查看往期版本' if zh else 'Earlier releases' }}</summary>
+        {% for item in changelog[1:] %}{{ release_row(item) }}{% endfor %}
+      </details>
+      {% endif %}
+    </section>
+    {% endif %}
   </main>
 </div>

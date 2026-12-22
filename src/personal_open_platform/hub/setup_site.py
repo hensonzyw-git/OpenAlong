@@ -402,10 +402,12 @@ OpenAlong · v{DAILY_VERSION}
 
 
 def mount_install(app, env, origin, resource):
+    """Mount the guide and return the signed release verified for this site, if any."""
     directory = os.environ.get("OPENALONG_RELEASE_DIR")
     version = agent_setup.VERSION
     trust = ""
     signed = {}
+    item = None
     if directory:
         item, signed, assets = distribution(directory)
         if (item["origin"], item["resource"]) != (origin, resource):
@@ -510,3 +512,5 @@ def mount_install(app, env, origin, resource):
                 "X-Checksum-SHA256": hashlib.sha256(data).hexdigest(),
             },
         )
+
+    return item

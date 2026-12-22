@@ -29,6 +29,7 @@ from .admin import env
 from .authorization import Flows, parameters
 from .continuous import secret
 from .identity import Logto
+from .release_info import public_changelog
 from .renewal import ConsentFlow
 from .store import Fault, clean, digest, now, require, revoke_host
 from .web_signin import SignIn
@@ -540,7 +541,8 @@ def create_site(
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     from .setup_site import mount_install
 
-    mount_install(app, env, origin, hub.continuous.resource)
+    release = mount_install(app, env, origin, hub.continuous.resource)
+    changelog = public_changelog(release)
     css = Path(__file__).with_name("website.css").read_text()
     landing_css = Path(__file__).with_name("landing.css").read_text()
     script = Path(__file__).with_name("website.js").read_text()
@@ -684,9 +686,11 @@ def create_site(
                 if exc.code != "login_required":
                     raise
             else:
-                return render(signed_in=True, zh=request.state.zh)
+                return render(signed_in=True, zh=request.state.zh, changelog=changelog)
         browser = secret()
-        response = render(challenge=digest(browser), zh=request.state.zh)
+        response = render(
+            challenge=digest(browser), zh=request.state.zh, changelog=changelog
+        )
         cookie(response, BROWSER, browser, 600)
         return response
 
