@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -15,6 +16,8 @@ import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
+from personal_open_platform.hub import projects
+from personal_open_platform.hub.proposal_delivery import Proposal, ProposalCall, handoff
 from personal_open_platform.hub.store import Hub
 
 
@@ -24,7 +27,8 @@ def port():
         return s.getsockname()[1]
 
 
-async def verify_mcp(url, token, mid):
+@asynccontextmanager
+async def connected(url, token):
     async with (
         httpx.AsyncClient(
             headers={"Authorization": "Bearer " + token}, trust_env=False
@@ -36,21 +40,61 @@ async def verify_mcp(url, token, mid):
 
         initial = await session.initialize()
         assert initial.serverInfo.version == PRODUCT_VERSION
-        tools = await session.list_tools()
+        names = {t.name for t in (await session.list_tools()).tools}
+
+        async def call(name, **args):
+            assert name in names
+            result = await session.call_tool(name, args)
+            assert not result.isError and result.structuredContent
+            return result.structuredContent
+
+        async def read(project_id, record_id):
+            return await call(
+                "project.read", project_id=project_id, record_id=record_id
+            )
+
+        yield names, call, read
+
+
+async def verify_mcp(url, writer, reader, mid, pid):
+    proposal = Proposal(
+        ("试演 v1 提议在听到铃声后移交一张提示卡。", "试演 v2 提议增加一次交接。"),
+        ("两轮共用同一侧台，首轮优先核实声音，以免错过交接。",),
+    )
+    async with connected(url, writer) as (names, call, read):
+        assert {"project.append", "project.read"} <= names
+        request = ProposalCall(proposal, pid, "rehearsal-v1", "requested", read)
+        receipt = await call("project.append", **request.arguments())
+        delivery = await request.deliver(receipt)
+        assert delivery.status == "recorded" and delivery.verified
+        assert delivery.text == proposal.text
+        rid = receipt["record_id"]
+        assert rid not in delivery.answer
+
+    async with connected(url, reader) as (names, call, read):
         assert {
             "save_memory",
             "recall_memory",
             "project.context",
             "search_services",
-        } <= {t.name for t in tools.tools}
-        assert "project.append" not in {t.name for t in tools.tools}
-        r = await session.call_tool("recall_memory", {"query": "周报"})
-        assert r.structuredContent["matches"][0]["id"] == mid
-        r = await session.call_tool(
-            "save_memory",
-            {"topic": "周报", "value": "先列风险", "memory_id": mid, "version": 1},
+            "project.read",
+        } <= names
+        assert "project.append" not in names
+
+        async def context(project_id):
+            return await call("project.context", project_id=project_id)
+
+        answer = await handoff(pid, rid, read, context, suggestion="先空台走一遍。")
+        assert delivery.text in answer and "未核实" in answer
+        assert "本端新建议\n先空台走一遍。" in answer and rid not in answer
+        view = await context(pid)
+        assert not view["can_append"]
+        assert [r["id"] for r in view["recent_records"]] == [rid]
+        assert (await call("recall_memory", query="周报"))["matches"][0]["id"] == mid
+        r = await call(
+            "save_memory", topic="周报", value="先列风险", memory_id=mid, version=1
         )
-        assert not r.isError and r.structuredContent["version"] == 2
+        assert r["version"] == 2
 
 
 def run(browser=None):
@@ -64,6 +108,9 @@ def run(browser=None):
         b, tb = hub.connect("local", "客户端 B")
         for h in (a, b):
             hub.grant("local", h, "collection", "个人", ["read", "update", "auto"])
+        pid = projects.create(hub, "local", "试演", "核对交接", "准备")
+        hub.grant("local", a, "project", pid, ["read", "append"])
+        hub.grant("local", b, "project", pid, ["read"])
         api, admin = port(), port()
         origin = f"http://127.0.0.1:{api}"
         console = f"http://127.0.0.1:{admin}"
@@ -106,7 +153,7 @@ def run(browser=None):
                         json={"topic": "周报", "value": "先列结果"},
                     )
                     r.raise_for_status()
-                    asyncio.run(verify_mcp(origin, tb, r.json()["id"]))
+                    asyncio.run(verify_mcp(origin, ta, tb, r.json()["id"], pid))
                     assert (
                         c.post("/tools/recall_memory", json={"query": "周报"}).json()[
                             "matches"

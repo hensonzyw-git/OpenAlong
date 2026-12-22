@@ -1,10 +1,11 @@
 """Cross-agent indexing and history through the real MCP and Console ASGI routes."""
 
+import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from threading import Barrier
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from mcp.server.streamable_http import StreamableHTTPServerTransport
@@ -23,6 +24,7 @@ from personal_open_platform.hub import (
 )
 from personal_open_platform.hub.agent_setup import event
 from personal_open_platform.hub.entry import TOOLS
+from personal_open_platform.hub.proposal_delivery import Proposal, ProposalCall, handoff
 from personal_open_platform.hub.store import digest, now
 
 REPO = "git:" + digest("example/catalog")
@@ -327,7 +329,7 @@ def test_project_tool_schema_and_stale_client(domain):
         return {t["name"]: t for t in tools}
 
     catalog = tools_by_name()
-    for tool in ("project.context", "project.append"):
+    for tool in ("project.context", "project.append", "project.read"):
         alias = catalog[tool.replace(".", "_")]
         assert (
             alias["description"],
@@ -346,6 +348,12 @@ def test_project_tool_schema_and_stale_client(domain):
     ):
         assert term in listing
     context = catalog["project_context"]["description"]
+    assert "已有提案、已确认决定和本端新建议" in context
+    assert "检索失败不能当作没有记录" in context
+    assert "按用户要求隐藏内部编号" in context
+    reading = catalog["project_read"]["description"]
+    assert "原连接、原项目和回执中的记录号" in reading
+    assert "读取成功不能证明首答已采用" in reading
     for term in (
         "本人已允许",
         "提案不等于批准",
@@ -384,7 +392,12 @@ def test_project_tool_schema_and_stale_client(domain):
         "数量",
         "适用条件",
         "多了要求",
-        "只按原规则补确定的缺项",
+        "按号回读",
+        "直接复用已核实的条目",
+        "服务看不到最终答复",
+        "哪版已保存、哪项有变化",
+        "不静默补写或沿用旧许可",
+        "同文记录只能作为候选",
         "不删减首答",
         "不传对话原文或敏感信息",
         "拒记时停止",
@@ -800,3 +813,174 @@ def test_topic_cursor_late_backfill_and_decisions(domain):
         == "invalid_occurred_at"
     )
     assert append(a, pid, "missing", mode="backfill")["error"] == "missing_occurred_at"
+
+
+def test_proposal_delivery_without_verified_receipt():
+    proposal = Proposal(("首轮提议交一张值班表。",))
+    draft = "首轮提议交两张值班表。"
+    for reason in ("declined", "read_only"):
+        unsent = proposal.unsent(reason, draft)
+        assert unsent.status == reason and not unsent.verified
+        assert unsent.text == draft and "未提交" in unsent.notice
+
+    read = AsyncMock()
+    call = ProposalCall(proposal, "first", "duty", "requested", read)
+    for receipt in (
+        None,
+        {"status": "recorded"},
+        {"status": "recorded", "record_id": "   "},
+        {"status": "recorded", "record_id": 12},
+        {"status": "pending", "record_id": "candidate"},
+        {"error": "internal_error", "request_id": "unknown"},
+    ):
+        result = asyncio.run(call.deliver(receipt, draft))
+        assert result.status == "unknown" and not result.verified
+        assert result.text == draft and "暂勿重发" in result.notice
+        assert "申请稿" in result.notice and "已存「" not in result.notice
+    read.assert_not_awaited()
+
+
+async def read_proposal(client, pid, rid):
+    return client("project_read", {"project_id": pid, "record_id": rid})
+
+
+@pytest.mark.parametrize("key", ["v1", "提案"])
+def test_proposal_key_is_not_a_redaction_rule(key):
+    proposal = Proposal(("v1 提案，先做一场预演。",))
+    row = {
+        "id": "record",
+        "kind": "proposal",
+        "mode": "requested",
+        "text": proposal.text,
+        "corrections": [],
+    }
+    call = ProposalCall(
+        proposal, "target", key, "requested", AsyncMock(return_value=row)
+    )
+    receipt = {"record_id": "record", "status": "recorded"}
+    delivery = asyncio.run(call.deliver(receipt))
+    assert delivery.verified and delivery.text == proposal.text
+    assert "原提案" in delivery.notice
+    explicit = asyncio.run(call.deliver(receipt, hidden=(key,)))
+    assert key not in explicit.answer
+
+
+def test_proposal_delivery_checks_real_read_before_comparing_draft(domain):
+    me = Browser(domain).login("delivery", domain.admin.invite())
+    a = connect(domain, me, "writer")
+    pid = register(a, REPO, "first")["project_id"]
+    other = register(a, SECOND, "second")["project_id"]
+    auto(me, True)
+    plan = Proposal(
+        ("v1 提议听到铃声后交一张工单。", "v2 提议增加一次演练。"),
+        ("两轮都走东门，先校验铃声以免漏听。",),
+    )
+    read = AsyncMock(wraps=partial(read_proposal, a))
+    call = ProposalCall(plan, pid, "bell", "automatic", read)
+    receipt = a("project_append", call.arguments())
+    rid = receipt["record_id"]
+    initial = asyncio.run(call.deliver(receipt))
+    read.assert_awaited_once_with(pid, rid)
+    assert initial.status == "recorded" and initial.verified
+    assert initial.text == plan.text and initial.text.count("东门") == 1
+
+    draft = f"v1 提议铃声或手势后交一张工单。\n{plan.items[1]}\nv3 增加复盘会。"
+    updated = asyncio.run(call.deliver(receipt, draft))
+    assert updated.text == draft and updated.verified
+    assert "未随本次申请保存" in updated.notice
+    for line in ("听到铃声", "铃声或手势", "都走东门", "复盘会"):
+        assert line in updated.notice
+    assert plan.items[1] not in updated.notice
+
+    # A search hit, even an exact one after a lost receipt, proves no submission identity.
+    [candidate] = a("project_search", {"project_id": pid, "query": plan.items[0]})[
+        "records"
+    ]
+    assert candidate["id"] == rid and candidate["text"] == plan.text
+    lost = asyncio.run(call.deliver(None))
+    assert lost.status == "unknown" and not lost.verified and read.await_count == 2
+    wrong = ProposalCall(plan, other, "bell", "automatic", read)
+    assert not asyncio.run(wrong.deliver(receipt)).verified
+    read.assert_awaited_with(other, rid)
+
+    original = asyncio.run(read_proposal(a, pid, rid))
+    for faulty in (
+        None,
+        AsyncMock(side_effect=TimeoutError("private_marker")),
+        AsyncMock(return_value={"error": "forbidden"}),
+        AsyncMock(return_value=candidate),
+        AsyncMock(return_value=dict(original, id="wrong")),
+        AsyncMock(return_value=dict(original, project=other)),
+        AsyncMock(return_value=dict(original, project_id=other)),
+        AsyncMock(return_value=dict(original, kind="observation")),
+        AsyncMock(return_value=dict(original, mode="requested")),
+        AsyncMock(return_value=dict(original, text="private_marker")),
+    ):
+        check = ProposalCall(plan, pid, "bell", "automatic", faulty)
+        reply = asyncio.run(check.deliver(receipt, draft))
+        assert reply.status == "recorded" and not reply.verified
+        assert reply.text == draft and "未核实" in reply.notice
+        assert "private_marker" not in reply.answer and "已存「" not in reply.notice
+    [row] = a("project_context", {"project_id": pid})["recent_records"]
+    assert row["id"] == rid and row["text"] == plan.text
+    assert not a("project_context", {"project_id": other})["recent_records"]
+
+
+def test_proposal_handoff_rechecks_current_decision_and_corrections(domain):
+    me = Browser(domain).login("continuation", domain.admin.invite())
+    a, b = (connect(domain, me, name) for name in ("sender", "receiver"))
+    pid = register(a, REPO, "first")["project_id"]
+    plan = Proposal(("展厅提议只做纸质单页，内部单号 BOX-777。",))
+    call = ProposalCall(plan, pid, "leaflet", "requested", partial(read_proposal, a))
+    receipt = a("project_append", call.arguments())
+    rid = receipt["record_id"]
+    hidden = ("BOX-777",)
+    draft = f"展厅提议不印单页。BOX-777 {rid}"
+    delivery = asyncio.run(call.deliver(receipt, draft, hidden))
+    assert delivery.verified and "只做纸质单页" in delivery.notice
+    assert "BOX-777" not in delivery.answer and rid not in delivery.answer
+
+    async def context(project_id):
+        return b("project_context", {"project_id": project_id})
+
+    read = AsyncMock(wraps=partial(read_proposal, b))
+
+    def receive(view=context):
+        return asyncio.run(
+            handoff(
+                pid, rid, read, view, suggestion=f"另试双色印刷。{pid}", hidden=hidden
+            )
+        )
+
+    first = receive()
+    read.assert_awaited_once_with(pid, rid)
+    assert "项目记录中的提案\n展厅提议只做纸质单页" in first
+    assert "未核实" in first and "本端新建议\n另试双色印刷" in first
+    assert all(value not in first for value in (rid, pid, "BOX-777", "sender", "我写"))
+    approve = partial(projects.approve, domain.hub, me.owner, pid, rid)
+    approve("旧版", "进行中", "过期稿", expires=now() - 1)
+    approve("下阶段", "验收", "验收稿")
+    assert "未核实" in receive()
+    current = approve("纸质样张", "进行中", "v1")
+    valid = receive()
+    assert "已确认决定\n纸质样张（进行中，v1）" in valid
+    assert all(value not in valid for value in (current, "过期稿", "验收稿"))
+    view = asyncio.run(context(pid))
+    [decision] = view["current_decisions"]
+    changed = dict(decision, basis=dict(decision["basis"], text="另一份材料"))
+    for bad in (
+        dict(view, id="another"),
+        dict(view, review_source={"kind": "owner", "error": "source_unavailable"}),
+        dict(view, current_decisions=[changed]),
+        {"error": "forbidden"},
+    ):
+        answer = receive(AsyncMock(return_value=bad))
+        assert "未核实" in answer and "纸质样张" not in answer
+    approve("纸质样张", "进行中", "v2")
+    assert "未核实" in receive()
+    append(a, pid, "fix", kind="correction", corrects=rid, text="改做手册。")
+    assert not asyncio.run(call.deliver(receipt)).verified
+    amended = receive()
+    assert "未核实当前版本" in amended and "只做纸质单页" not in amended
+    assert "改做手册" not in amended and "另试双色印刷" in amended
+    assert len(asyncio.run(context(pid))["recent_records"]) == 2
