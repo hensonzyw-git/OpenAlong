@@ -196,7 +196,10 @@
 <button class="danger">撤销连接</button></form></details>
 </article>{% else %}<p>暂无连接。{% if not shared %}创建后先选择工具，再分配对象。{% endif %}</p>{% endfor %}
 
+{% elif tab=='daily-project' %}
+{% include 'console_daily.html' %}
 {% elif tab=='projects' %}
+{% if daily_enabled %}<p><a href="/console/daily-project">日常项目 · 系统专用</a>　下方为自建项目。</p>{% endif %}
 {% if shared %}{{policy.defaults()}}{% else %}<p>在 Agent 对话中创建项目。这里可以查看历史，调整每条连接的权限。</p>{% endif %}
 {% for p in projects %}<article><small>{{p.stage}} · {{p.id}}</small><h2>{{p.title}}</h2><p>{{p.goal}}</p>
 {% if p.bindings %}

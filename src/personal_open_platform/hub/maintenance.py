@@ -383,6 +383,23 @@ def run(args):
     root = args.root
     recovery = args.recovery_directory
     action = "backup" if args.backup else args.maintenance
+    if action in ("upgrade-schema", "resume-schema"):
+        check(recovery and args.point and args.baseline and not args.backup)
+        target = schema_target(recovery, args.point, args.baseline)
+        with privileged(root, "upgrade-schema", target) as tx:
+            key = env_key(
+                "POP_CONTENT_KEY" if "POP_CONTENT_KEY" in os.environ else "POP_HUB_KEY"
+            )
+            upgrade_schema(
+                root,
+                key,
+                recovery,
+                args.point,
+                args.baseline,
+                resume=action == "resume-schema",
+                tx=tx,
+            )
+        return
     uses_point = action in {"migrate", "restore", "cleanup"}
     destination = (args.point if uses_point else args.backup) or root
     with privileged(
@@ -483,3 +500,192 @@ def run(args):
             report = {k: info[k] for k in ("generation", "verified", "created")}
             report["backups"] = repo.backup_status(info)
             print(json.dumps(report))
+
+
+def schema_target(recovery, rollback, baseline):
+    from .store import encode
+
+    return encode(
+        [
+            "daily-project-v2",
+            *(str(p.resolve()) for p in (recovery, rollback, baseline)),
+        ]
+    )
+
+
+def _schema_paths(root, recovery, rollback, baseline):
+    for d in (root, recovery, rollback.parent, baseline.parent):
+        check(
+            d.is_dir() and d.absolute() == d.resolve() and not d.stat().st_mode & 0o022,
+            "unsafe_directory",
+        )
+    check(
+        not recovery.resolve().is_relative_to(root.resolve())
+        and not root.resolve().is_relative_to(recovery.resolve())
+    )
+    check(rollback.resolve() != baseline.resolve(), "invalid_maintenance_point")
+    for path in rollback, baseline:
+        check(not path.is_symlink() and not path.name.startswith(".oa-"))
+        check(
+            path.resolve()
+            not in {
+                root.resolve() / "hub.sqlite3",
+                root.resolve() / ".authorization-checkpoint",
+                recovery.resolve() / "head",
+            }
+        )
+        if path.exists():
+            check(
+                path.is_file()
+                and not path.stat().st_mode & 0o077
+                and path.stat().st_nlink == 1
+            )
+
+
+def _verified_point(path, key, kind, head):
+    header, body = point(path, key)
+    check(
+        header["purpose"] == kind
+        and header["instance"] == head["instance"]
+        and header["generation"] == head["generation"]
+        and header["source"] == head["inventory"]
+    )
+    with closing(
+        vault.open_db(
+            body,
+            key,
+            instance=head["instance"],
+            generation=head["generation"],
+            purpose=kind,
+        )
+    ) as db:
+        check(vault.inventory(db, key) == header["inventory"])
+        if kind == "backup":
+            from . import daily_schema
+
+            check(daily_schema.installed(db))
+            for table in (
+                "daily_access",
+                "daily_model_grants",
+                "accesses",
+                "refreshes",
+            ):
+                check(not db.execute(f"SELECT 1 FROM {table}").fetchone())
+        else:
+            check(header["inventory"] == head["inventory"])
+
+
+def upgrade_schema(root, key, recovery, rollback, baseline, *, resume=False, tx=None):
+    """Offline only. Never commit G+2 to repair a lost G+1 receipt."""
+    from . import daily_schema, vault_schema
+    from .store import encode
+
+    _schema_paths(root, recovery, rollback, baseline)
+    check(len(key) == 32)
+    marker = root / ".oa-maintenance"
+    checkpoint = root / ".authorization-checkpoint"
+    target = schema_target(recovery, rollback, baseline)
+    repo = Repository.empty_target(root, key, recovery, True)
+    with locked(root), locked(recovery):
+        _schema_paths(root, recovery, rollback, baseline)
+        check(
+            not marker.is_symlink() and marker.exists() == resume,
+            "invalid_upgrade_state",
+        )
+        state = verify(key, read(marker), "schema-upgrade") if resume else None
+        if resume:
+            check(
+                state["authorization_target"] == target
+                and state["purpose"] == "schema-upgrade"
+                and state["rollback_digest"] == digest(read(rollback))
+                and state["checkpoint_digest"] == digest(read(checkpoint))
+            )
+            current = repo.state()
+            check(
+                state["instance"] == current["instance"]
+                and state["term"] == current["term"]
+            )
+        db, head = repo.load()
+        with closing(db):
+            check(head["verified"] and head["inventory"] == vault.inventory(db, key))
+            check(
+                db.execute("SELECT marker FROM checkpoint").fetchone()[0].encode()
+                == read(checkpoint)
+            )
+            check(
+                json.loads(db.execute("SELECT identity FROM domain").fetchone()[0])[1]
+                == "hub"
+            )
+            generation = head["generation"]
+            if tx:
+                tx.before = generation
+            if not resume or generation == state["source_generation"]:
+                check(not baseline.exists() and not daily_schema.installed(db))
+                profile = vault_schema.inspect(db)
+                check("account_policy" in profile and "domain" in profile)
+                rows = vault_schema.read(db, profile)
+                if not rollback.exists():
+                    check(not resume)
+                    _point(db, rollback, key, head, "rollback")
+                _verified_point(rollback, key, "rollback", head)
+                db.executescript(daily_schema.SCHEMA)
+                new = vault_schema.inspect(db)
+                check(
+                    vault_schema.read(db, profile) == rows
+                    and not any(vault_schema.read(db, new - profile).values())
+                )
+                inv = vault.inventory(db, key)
+                expected = {
+                    "purpose": "schema-upgrade",
+                    "instance": head["instance"],
+                    "term": head["term"],
+                    "source_generation": generation,
+                    "source_digest": head["digest"],
+                    "source_profile": 4,
+                    "target_profile": 5,
+                    "source_inventory_digest": digest(
+                        encode(head["inventory"]).encode()
+                    ),
+                    "expected_inventory_digest": digest(encode(inv).encode()),
+                    "rollback_path": str(rollback.resolve()),
+                    "rollback_digest": digest(read(rollback)),
+                    "baseline_path": str(baseline.resolve()),
+                    "authorization_target": target,
+                    "checkpoint_digest": digest(read(checkpoint)),
+                }
+                if resume:
+                    check(expected == state)
+                else:
+                    state = expected
+                    atomic(marker, signed(key, state, "schema-upgrade"), exclusive=True)
+                repo.commit(db, head)
+            else:
+                check(generation == state["source_generation"] + 1)
+        cold = Repository.empty_target(root, key, recovery, True)
+        db, head = cold.load()
+        with closing(db):
+            check(
+                head["generation"] == state["source_generation"] + 1
+                and head["term"] == state["term"]
+                and head["instance"] == state["instance"]
+                and head["previous"] == state["source_digest"]
+            )
+            check(
+                daily_schema.installed(db)
+                and vault.inventory(db, key) == head["inventory"]
+                and digest(encode(head["inventory"]).encode())
+                == state["expected_inventory_digest"]
+            )
+            check(
+                digest(read(checkpoint)) == state["checkpoint_digest"]
+                and db.execute("SELECT marker FROM checkpoint").fetchone()[0].encode()
+                == read(checkpoint)
+            )
+            if not baseline.exists():
+                _point(db, baseline, key, head, "backup")
+            _verified_point(baseline, key, "backup", head)
+            if tx:
+                tx.after = head["generation"]
+        marker.unlink()
+        sync(root)
+        return head["generation"]

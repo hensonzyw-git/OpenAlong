@@ -118,6 +118,8 @@ def main(argv=None, *, personal=False):
         "--maintenance",
         choices=(
             "initialize",
+            "upgrade-schema",
+            "resume-schema",
             "migrate",
             "resume",
             "rotate",
@@ -195,7 +197,24 @@ def main(argv=None, *, personal=False):
         action="store_true",
         help="Verify a restore candidate without activating it",
     )
+    parser.add_argument("--baseline", type=Path)
     args = parser.parse_args(argv)
+    upgrade = args.maintenance in ("upgrade-schema", "resume-schema")
+    if upgrade:
+        if not (
+            args.root and args.point and args.recovery_directory and args.baseline
+        ) or (
+            args.backup
+            or args.verify_only
+            or args.copies_verified
+            or args.wiki_references_verified
+            or args.personal_service
+        ):
+            parser.error(
+                "Schema upgrade requires isolated root, recovery, rollback and baseline paths"
+            )
+    elif args.baseline:
+        parser.error("--baseline requires schema upgrade")
     if args.verify_only and args.maintenance != "restore":
         parser.error("--verify-only requires --maintenance restore")
     if personal and (

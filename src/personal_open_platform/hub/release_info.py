@@ -7,12 +7,16 @@ from functools import lru_cache
 from importlib import metadata
 from pathlib import Path
 
-from . import agent_setup, plugin_update
+from . import agent_setup, daily_rules, plugin_update
 
 RELEASE_HEADER = "OpenAlong-Release"
 NOTES = (
-    "项目工具说明明确了如何核对已存提案，接入组件可按记录号回读并提示改稿差异。授权、撤权与审批规则不变。"
-    "安装包仍为 0.3.4，无需为本次服务更新升级插件。日用规则沿用 0.3.2（代际 2）。"
+    "官方实例仅允许实例所有者开启日常项目，其他成员和邀请不变。"
+    "成稿后，助手可提交本次完整可见对话和可编辑正文，其他已授权连接可接着修改。"
+    "助手可能漏交，请以回读结果为准。账号和连接默认关闭，需本人分别授权。未启用付费整理。"
+    "旧实例启用日常项目前需暂停写入并升级存储，升级后不能直接切回旧程序。"
+    f"插件 {agent_setup.VERSION} 和日用规则 {daily_rules.DAILY_VERSION} 分开更新。"
+    "第三代规则须本人确认，单独升级插件不会启用。"
     "首次添加或接管日用规则需本人确认，仅升级插件保留个人指令。"
     "记忆与项目沿用账号授权，需本人完成的登录、导入和 Hook 审阅按端提示。"
     "0.1.0 插件需从原实例手动升级一次，已启用的兼容自动更新保留原选择。"
@@ -51,6 +55,20 @@ def release_date(issued):
 
 # Public summaries only. A publisher's full notes belong in the Console.
 PUBLIC_SUMMARIES = {
+    "0.3.8": (
+        "官方实例仅允许实例所有者开启日常项目。普通项目和邀请不受影响。",
+        (
+            "Only the instance owner can enable Daily Projects on the official service. "
+            "Regular projects and invitations are unchanged."
+        ),
+    ),
+    "0.3.7": (
+        "日常项目限个人试用。你可以在单独授权的连接之间接着改稿。默认关闭。",
+        (
+            "Daily Projects is in a limited personal trial. Continue editing drafts across "
+            "connections you authorize individually. The feature is off by default."
+        ),
+    ),
     "0.3.6": (
         "支持这项功能的客户端可以按记录号找回已保存的提案，并提示交付稿改了哪些内容。",
         (

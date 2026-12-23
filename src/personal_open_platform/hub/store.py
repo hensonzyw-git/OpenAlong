@@ -355,6 +355,7 @@ class Hub:
                         409,
                     )
             elif kind == "project":
+                require_regular_project(db, target)
                 require(
                     audience in ("hub", "project")
                     and rights <= {"read", "append", "export"}
@@ -433,6 +434,18 @@ def cancel_pending(db, host):
         "UPDATE requests SET state='cancelled',payload=NULL WHERE host=? AND state='pending'",
         (host,),
     )
+
+
+def is_daily_project(db, pid):
+    from .daily_schema import installed
+
+    return installed(db) and bool(
+        db.execute("SELECT 1 FROM daily_projects WHERE project=?", (pid,)).fetchone()
+    )
+
+
+def require_regular_project(db, pid):
+    require(not is_daily_project(db, pid))
 
 
 def active(db, host):

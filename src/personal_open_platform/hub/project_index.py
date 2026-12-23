@@ -3,7 +3,16 @@
 import re
 
 from .account_policy import grant_new_project
-from .store import clean, digest, encode, now, permissions, require, uid
+from .store import (
+    clean,
+    digest,
+    encode,
+    is_daily_project,
+    now,
+    permissions,
+    require,
+    uid,
+)
 
 REVIEW = "repository_needs_review"
 
@@ -17,7 +26,8 @@ def _access(db, host, enabled, pid, *, writing):
         "project.search",
     } & enabled
     require(
-        db.execute(
+        not is_daily_project(db, pid)
+        and db.execute(
             "SELECT 1 FROM projects WHERE id=? AND owner=?", (pid, host.owner)
         ).fetchone()
         and reads

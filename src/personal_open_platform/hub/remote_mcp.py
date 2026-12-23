@@ -131,6 +131,8 @@ def inspect_tool(item):
         item["name"], desc
     ):
         reason = "存在写入、副作用或费用风险"
+    if item["name"].startswith("daily_project_"):
+        reason = "平台保留工具名"
     required = item.get("requiredScopes", a.get("requiredScopes", []))
     other = a.get("requiredScopes", required)
     if not (
@@ -263,7 +265,11 @@ class Endpoint:
     def __init__(self, db, service):
         row = get(db, service["owner"], service["id"])
         catalog = json.loads(row["catalog"])
-        self.checks = json.loads(row["checks"])
+        self.checks = {
+            k: v
+            for k, v in json.loads(row["checks"]).items()
+            if not k.startswith("daily_project_")
+        }
         self.schemas = {n: catalog[n]["schema"] for n in self.checks}
         self.descriptions = {n: catalog[n]["description"] for n in self.checks}
         self.resource = row["url"]
@@ -451,6 +457,7 @@ class Remote:
                 with self.hub.db() as db:
                     current(db)
                     resolve(db, host, {}, identifier, params)
+                require(not name.startswith("daily_project_"))
                 result = client.call(name, params)
                 with self.hub.db(True) as db:
                     current(db)

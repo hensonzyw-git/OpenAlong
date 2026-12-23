@@ -1,0 +1,48 @@
+{% macro action(op) %}{{post("dp_" ~ op)}}{{field("revision",dp.revision if dp else "")}}{% endmacro %}
+<article><h2>系统专用 · {{ {'active':'已开启','paused':'已暂停','closed':'已关闭'}.get(dp.state,'未开启') }}</h2>
+<p>助手在交付成稿后提交完整可见对话和原文。回读核对后才能接续。助手可能漏交，断网或提前关窗可能未存入，无离线补传。没有交付不存，不写入个人记忆。</p>
+<p>自首次存入起保留 30 天，追加不续期。折叠原文可恢复至到期，新折叠至少可恢复 7 天。</p>
+<div class="wrap">
+{% for op,title in ([('enable','开启日常项目')] if not dp or dp.state=='closed' else [('pause','暂停提交和整理') if dp.state=='active' else ('resume','恢复提交'),('close','关闭并撤销全部日常授权')]) %}
+<form action="/actions" method="post">{{action(op)}}<button>{{title}}</button></form>{% endfor %}
+</div></article>
+{% if dp %}
+<nav class="wrap"><a href="/console/daily-project">交付记录</a><a href="?view=folds">折叠与恢复</a><a href="?view=settings">连接授权和整理费用</a></nav>
+{% if impact %}
+<article><h2>确认删除整段对话</h2>
+<p>将删除 {{impact.count}} 条消息、{{impact.versions|length}} 份交付及 {{impact.folds|length}} 条折叠与恢复记录。</p>
+{% for id,title,snapshot in impact.versions %}<p>{{title}} · 版本 {{id[:8]}} · 提交 {{snapshot[:8]}}</p>{% endfor %}
+<p>关联任务 {{impact.jobs|length}} 项。{% for id,state in impact.jobs %}{{state}} {% endfor %}已发送的请求无法撤回，可能仍会计费。</p>
+<p>其他会话中的后代版本 {{impact.descendants}} 份独立保留。保留必要版本关系、费用证据及防重放标记。加密备份按原期限回收。删除后无法恢复。</p>
+<form action="/actions" method="post">{{action('delete_confirm')}}{{field('conversation',impact.cid)}}{{field('expires',impact.expires)}}{{field('proof',impact.proof)}}
+<button class="danger">确认彻底删除</button> <a href="/console/daily-project">取消</a></form></article>
+{% elif params.view=='settings' %}
+<article><h2>逐个连接授权</h2><p>主动提交还需要开启<a href="/console/projects">主动记录重要进展</a>及连接的项目追加权限。提交和查看过程均需读取交付权限。</p>
+{% for c in connections %}
+<h3>{{c.name}} · {{c.host[:8]}} · {{c.status}}</h3>
+<form action="/actions" method="post">{{action("grant")}}{{field("host",c.host)}}
+{% for k,v in [('search','搜索'),('read','读取交付'),('submit','交付时提交'),('context','查看过程')] %}{{check("rights",k,v,k in c.rights)}}{% endfor %}
+<button>保存该连接授权</button></form>
+{% if c.rights %}<form action="/actions" method="post">{{action("revoke")}}{{field("host",c.host)}}<button class="secondary">撤销该连接</button></form>{% endif %}
+{% else %}<p>暂无合格的 OAuth 连接。</p>{% endfor %}</article>
+<article><h2>后台整理 · {{'已授权' if model_enabled else '未授权'}}</h2>
+<p>独立账单每天一次，每批最多 4 次调用、5 元，无月限。空载不调用。仅发送筛选后的新增冗余过程消息，历史消息不补发。</p>
+{% if runtime and runtime.paused_reason %}<p>暂停原因 {{runtime.paused_reason}}</p>{% endif %}
+{% if model_enabled %}<form action="/actions" method="post">{{action("model_disable")}}<button>停止整理并撤销授权</button></form>
+{% elif billing_ready and dp.state=='active' %}<form action="/actions" method="post">{{action("model_enable")}}{{check("confirm","yes","同意向 DeepSeek 发送上述内容及计费")}}<button>授权整理</button></form>
+{% else %}<p>请先开启项目并核实独立账单和价格有效期。</p>{% endif %}
+{% for a in attempts %}<p>{{a.started|stamp}} · {{a.status}} · {{'未结算，预留' if a.cost is none else '费用'}} {{(a.reserved if a.cost is none else a.cost)/1000000}} 元</p>{% endfor %}</article>
+{% else %}
+{% if params.view=='list' %}<form method="get"><input name="q" maxlength="128" placeholder="搜索标题或正文" value="{{params.q or ''}}"><button>搜索</button></form>{% endif %}
+{% for d in deliveries %}<article><h2><a href="?view=delivery&amp;version={{d.version}}">{{d.title}}</a></h2>
+<p>{{d.filename or '回答成稿'}} · {{d.stored_at|stamp}} 存入 · {{d.expires|stamp}} 到期</p>
+<a href="?view=conversation&amp;conversation={{d.cid}}">查看完整对话</a>
+{% if params.view=='delivery' %}<pre>{{d.body}}</pre>{% endif %}
+<form action="/actions" method="post">{{action('delete_preview')}}{{field("conversation",d.cid)}}<button class="secondary">预览整段删除影响</button></form></article>
+{% else %}{% if params.view=='list' %}<p>没有找到有效交付。</p>{% endif %}{% endfor %}
+{% for m in messages %}<article><small><a href="?view=conversation&amp;conversation={{m.conversation}}">对话 {{m.conversation[:8]}}</a> · {{m.seq}} · {{'用户' if m.role=='user' else '助手'}}</small>
+{% if m.fold %}<p>{{m.folded_at|stamp}} 折叠 · {{reasons[m.reason]}} · {{m.expires|stamp}} 到期</p>{% endif %}
+<pre>{{m.body}}</pre>
+{% if m.restored_at %}<p>{{m.restored_at|stamp}} 已恢复</p>{% elif m.fold %}<form action="/actions" method="post">{{action('restore_fold')}}{{field('fold_id',m.fold)}}{{field('fold_revision',m.revision)}}<button>恢复原文</button></form>{% endif %}</article>{% endfor %}
+{% if more %}<a href="?{{dict(params,page=params.page+1)|urlencode}}">下一页</a>{% endif %}
+{% endif %}{% endif %}

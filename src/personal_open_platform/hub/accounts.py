@@ -273,7 +273,9 @@ def session(db, token, csrf=None, admin=False):
 
 def end_access(db, owner):
     from . import semantic
+    from .daily_project import close
 
+    close(db, owner)
     semantic.disable(db, owner)
     db.execute("UPDATE members SET generation=generation+1 WHERE owner=?", (owner,))
     db.execute("DELETE FROM browsers WHERE owner=?", (owner,))
@@ -761,6 +763,9 @@ def assign(db, owner, hid, kind, target, rights):
 
 def validate_grant(db, owner, kind, target, rights, old):
     if kind == "project":
+        from .store import require_regular_project
+
+        require_regular_project(db, target)
         require(
             rights <= READ_PROJECT | {"append"}
             and db.execute(

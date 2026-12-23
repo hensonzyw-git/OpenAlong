@@ -62,7 +62,7 @@ DIRECT = {
     "account_policy",
     "account_grants",
 }
-GLOBAL = {"domain", "checkpoint", "memory_epoch"}
+GLOBAL = {"daily_delete_scopes", "domain", "checkpoint", "memory_epoch"}
 ADMIN_EVENTS = {"invite", "cancel_invite", "registered", "disable", "enable"}
 LINKS = {
     "history": ("memory:memories",),
@@ -107,11 +107,67 @@ LINKS = {
     "remotes": ("service:services",),
     "last_business": ("host:hosts",),
     "calls": ("host:hosts",),
+    "daily_projects": (
+        "owner:members",
+        "project:projects",
+    ),
+    "daily_access": (
+        "owner:members",
+        "project:projects",
+        "host:hosts",
+    ),
+    "daily_conversations": (
+        "project:projects",
+        "origin_host:hosts",
+    ),
+    "daily_messages": ("conversation:daily_conversations",),
+    "daily_snapshots": (
+        "conversation:daily_conversations",
+        "record:records",
+    ),
+    "daily_versions": ("project:projects",),
+    "daily_deliveries": (
+        "snapshot:daily_snapshots",
+        "version:daily_versions",
+    ),
+    "daily_branch_resolutions": (
+        "version:daily_versions",
+        "superseded_tip:daily_versions",
+    ),
+    "daily_model_grants": (
+        "owner:members",
+        "project:projects",
+    ),
+    "daily_model_runtime": (
+        "owner:members",
+        "project:projects",
+    ),
+    "daily_jobs": (
+        "project:projects",
+        "snapshot:daily_snapshots",
+    ),
+    "daily_job_messages": (
+        "job:daily_jobs",
+        "message:daily_messages",
+    ),
+    "daily_folds": (
+        "conversation:daily_conversations",
+        "message:daily_messages",
+        "job:daily_jobs",
+    ),
+    "daily_attempts": (
+        "owner:members",
+        "project:projects",
+        "job:daily_jobs",
+    ),
+    "daily_tombstones": ("project:projects",),
 }
 SPECIAL = {"audit", "request_metrics", "events"}
 TARGETS = {"project": "projects", "service": "services", "memory": "memories"}
 # Only these columns may be absent from an existing relation.
 OPTIONAL = {
+    ("daily_jobs", "snapshot"),
+    ("daily_attempts", "job"),
     ("memory_stops", "target"),
     ("import_items", "memory"),
     ("import_results", "memory"),
@@ -156,6 +212,13 @@ def registry():
         ref.executescript(accounts.web_schema())
         complete = tables(ref)
         profiles[frozenset(complete)] = extension + accounts.web_schema()
+        from . import daily_schema
+
+        ref.executescript(daily_schema.SCHEMA)
+        complete = tables(ref)
+        profiles[frozenset(complete)] = (
+            extension + accounts.web_schema() + daily_schema.SCHEMA
+        )
         check(complete.keys() == DIRECT | GLOBAL | LINKS.keys() | SPECIAL)
         columns = {
             name: tuple(r[1] for r in ref.execute(f'PRAGMA table_info("{name}")'))
@@ -174,7 +237,7 @@ def inspect(db, *, legacy=False):
     return frozenset(found)
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=8)
 def template(profile):
     """Cache only an EMPTY schema created by our code, without triggers."""
     profiles = registry()[1]
@@ -220,6 +283,9 @@ def restore(data):
         for sql in triggers:
             db.execute(sql)
         memory.check_integrity(db)
+        from . import daily_schema
+
+        daily_schema.check_integrity(db)
         return db
     except BaseException:
         db.close()
@@ -261,6 +327,7 @@ def partition(data):
     records = {}
     decisions = {}
     changes = {}
+    check(not data.get("daily_delete_scopes"))
     check(len(data["memory_epoch"]) == 1)
     for name in (
         *sorted(GLOBAL),

@@ -132,6 +132,11 @@ def invalidate_snapshot(db):
     tables = {
         r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
     }
+    if "daily_projects" in tables:
+        from .daily_project import close
+
+        for row in db.execute("SELECT owner FROM daily_projects").fetchall():
+            close(db, row[0])
     if "model_scopes" in tables:
         from .semantic import invalidate_snapshot as stop_models
 

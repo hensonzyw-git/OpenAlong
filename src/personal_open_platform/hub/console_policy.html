@@ -34,6 +34,7 @@
 <p>所有 Agent 共用。新项目的默认范围适用于以后在任一端新建或迁入的项目。下方可单独管理已有项目。</p>
 <form action="/actions" method="post">{{post("account_rule")}}{{field("revision",shared.revision)}}{{field("kind","defaults")}}
 <div class="wrap">{{check("create","1","允许按要求创建项目",shared.may_create)}}{{check("proactive","1","主动记录重要进展",shared.proactive)}}</div>
+{% if daily_enabled %}<p>日常交付的主动提交也受此开关限制，另需<a href="/console/daily-project?view=settings">逐个连接授权</a>。关闭后停止日常提交。</p>{% endif %}
 <small>关闭主动记录后，只有你明确要求时才会保存。仍需项目允许追加。</small>
 <h3>新建或迁入后的默认权限</h3>
 <div class="wrap">{% for k,v in project_rights.items() %}{% set n='project.append' if k=='append' else k %}{{check("preset",n,v,n in shared.defaults)}}{% endfor %}</div>

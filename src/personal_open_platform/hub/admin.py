@@ -83,7 +83,11 @@ def snapshot(hub, owner, endpoints, tab, *, include_memory=True):
                 s["delegated"] = bool(ep.delegation)
             except Fault:
                 s["changed"] = True
-        work = rows("SELECT * FROM projects WHERE owner=?")
+        work = [
+            r
+            for r in rows("SELECT * FROM projects WHERE owner=?")
+            if not projects.is_daily_project(db, r["id"])
+        ]
         for p in work if tab == "projects" else []:
             p["approvals"], source = projects.reviews(hub, db, p["id"])
             p["context"] = projects.context(db, p, p["approvals"], source)

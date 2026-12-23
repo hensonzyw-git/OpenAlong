@@ -6,7 +6,9 @@ from pathlib import Path
 
 import pytest
 
+from personal_open_platform.hub import agent_setup
 from personal_open_platform.hub import daily_rules as daily
+from personal_open_platform.hub.daily_tools import DAILY_PROJECT_TOOLS
 
 BINDING = {
     "origin": "https://site.invalid",
@@ -53,10 +55,47 @@ def auto(host, **kw):
     )
 
 
-def bump(monkeypatch, version="0.3.3", generation=2):
+def bump(monkeypatch, version=None, generation=None):
+    if version is None:
+        major_minor, patch = daily.DAILY_VERSION.rsplit(".", 1)
+        version = f"{major_minor}.{int(patch) + 1}"
+    if generation is None:
+        generation = daily.DAILY_GENERATION
     monkeypatch.setattr(daily, "DAILY_VERSION", version)
     monkeypatch.setattr(daily, "DAILY_GENERATION", generation)
     monkeypatch.setattr(daily, "DAILY_TEXT", daily.DAILY_TEXT + "Updated guidance.\n")
+
+
+@pytest.mark.parametrize("host", FILES)
+def test_daily_delivery_needs_new_generation_consent(host, monkeypatch):
+    with monkeypatch.context() as old:
+        old.setattr(daily, "DAILY_VERSION", "0.3.2")
+        old.setattr(daily, "DAILY_GENERATION", 2)
+        old.setattr(daily, "DAILY_TEXT", "## OpenAlong 日用\n\n仅传必要摘要。\n")
+        change(host)
+    prior = target(host).read_bytes()
+    assert call(host)["status"] == auto(host)["status"] == "review_required"
+    assert target(host).read_bytes() == prior
+    assert change(host)["status"] == "applied"
+    installed = target(host).read_text()
+    assert installed.count(daily.DELIVERY_RULES) == 1
+    assert all(tool in daily.DELIVERY_RULES for tool in DAILY_PROJECT_TOOLS)
+    assert "can_submit=true" in installed and "mode=on_delivery" in installed
+    assert "完整可见对话" in installed and "逐字正文" in installed
+    assert "个人记忆和普通项目只传" in installed
+    assert change(host, "rollback")["status"] == "rolled_back"
+    assert target(host).read_bytes() == prior
+    assert auto(host)["status"] == "review_required"
+
+
+@pytest.mark.parametrize("host", agent_setup.NATIVE)
+def test_plugin_alone_does_not_enable_delivery(host):
+    files = agent_setup.plugin_files(host, resource=BINDING["resource"])
+    skill = files["skills/openalong/SKILL.md"].decode()
+    assert "安装或更新本技能不启用" in skill
+    assert daily.DELIVERY_RULES.splitlines()[0].removeprefix("### ") in skill
+    assert "project_append 绝不提交聊天全文" in skill
+    assert "daily_project_submit" not in skill
 
 
 @pytest.mark.parametrize("host", ["codex", "claude"])
@@ -205,6 +244,8 @@ def test_native_confirmation_for_each_operation(monkeypatch, tmp_path):
     assert not prompts
     with pytest.raises(ValueError, match="declined"):
         change(host, publisher="")
+    assert "完整可见对话和逐字正文" in prompts[-1]
+    assert "单独授权" in prompts[-1]
     assert not list(tmp_path.iterdir())
     with monkeypatch.context() as m:
         m.setattr(daily, "_daily_confirm", lambda *args: True)
@@ -358,7 +399,7 @@ def test_manual_rollback_pauses_until_explicit_reapply(monkeypatch):
 def test_cross_generation_review_is_visible_after_rollback(monkeypatch):
     host = "codex"
     change(host)
-    bump(monkeypatch, generation=3)
+    bump(monkeypatch, generation=daily.DAILY_GENERATION + 1)
     change(host)
     change(host, "rollback")
     assert call(host)["paused"] and call(host)["status"] == "review_required"
@@ -370,7 +411,7 @@ def test_automatic_requires_compatible_and_pristine_native_host(host, monkeypatc
     change(host)
     before = target(host).read_bytes()
     with monkeypatch.context() as patch:
-        bump(patch, generation=3)
+        bump(patch, generation=daily.DAILY_GENERATION + 1)
         assert call(host)["status"] == auto(host)["status"] == "review_required"
         assert target(host).read_bytes() == before
     bump(monkeypatch)
@@ -414,7 +455,7 @@ def test_edited_shared_document_retains_only_original_range(monkeypatch):
     file.write_text("Unrelated first line.\n" + manual + "Unrelated last line.\n")
     change("claude", adopt=True)
     file.write_text(file.read_text().replace("last line", "new text"))
-    bump(monkeypatch, generation=3)
+    bump(monkeypatch, generation=daily.DAILY_GENERATION + 1)
     assert "Updated guidance." in call("claude")["change"]
     assert change("claude")["status"] == "applied"
     assert "Unrelated" not in receipt("claude").read_text()

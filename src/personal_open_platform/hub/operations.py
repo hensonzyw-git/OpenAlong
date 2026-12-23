@@ -23,6 +23,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 from .store import Fault
 
 MAINTENANCE = {
+    "upgrade-schema",
     "initialize",
     "migrate",
     "rotate",

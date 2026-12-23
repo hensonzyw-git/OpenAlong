@@ -7,7 +7,6 @@ import json
 import os
 import re
 import secrets
-import sqlite3
 import stat
 import tempfile
 import time
@@ -401,11 +400,13 @@ class Repository:
         check(digest(data) == head["digest"], "recovery_required")
         self.replica(head)
         if self.cached and self.cached[0] == head["digest"]:
-            db = sqlite3.connect(":memory:")
-            db.row_factory = sqlite3.Row
+            from . import daily_schema, vault_schema
+
+            db = vault_schema.connect()
             db.deserialize(self.cached[1])
             db.execute("PRAGMA temp_store=MEMORY")
             db.execute("PRAGMA foreign_keys=ON")
+            daily_schema.check_integrity(db)
         else:
             db = self.decode(data, head)
             self.remember(head, db)
@@ -502,6 +503,7 @@ class Repository:
     def transaction(self, write=False, after=None):
         # Don't keep the file locks during long-running readers or network calls.
         with locked(self.root), locked(self.recovery):
+            check(not (self.root / ".oa-maintenance").exists(), "migration_in_progress")
             db, head = self.load()
             if write:
                 with closing(db):

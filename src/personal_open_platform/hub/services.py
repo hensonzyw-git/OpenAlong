@@ -145,9 +145,23 @@ class Endpoint:
     # A delegated endpoint is an independent personal MCP, never its internal backend.
     delegation: dict | None = None
     data_adapter: bool = False
+    copy_policy: str = "reference_only"
 
     def __post_init__(self):
         trusted_url(self.url, allow_loopback_http=True)
+        require(
+            self.copy_policy == "reference_only"
+            or (
+                self.copy_policy == "daily_project_copy_v1"
+                and self.provider == "kb"
+                and "kb.read_page" in self.schemas
+                and (self.delegation or self.data_adapter)
+                and "offset" in self.schemas["kb.read_page"].get("properties", {})
+                and not self.listing
+            ),
+            "invalid_copy_policy",
+            400,
+        )
         if self.data_adapter:
             require(
                 not self.delegation
@@ -253,6 +267,11 @@ class Endpoint:
                     self.listing,
                     *([self.delegation] if self.delegation else []),
                     *(["signed-data-v1"] if self.data_adapter else []),
+                    *(
+                        [["copy_policy", self.copy_policy]]
+                        if self.copy_policy != "reference_only"
+                        else []
+                    ),
                 ]
             )
         )
@@ -892,7 +911,24 @@ def read_success(result):
     )
 
 
-async def read(hub, host, endpoints, identifier, arguments, client=remote):
+async def read(
+    hub,
+    host,
+    endpoints,
+    identifier,
+    arguments,
+    client=remote,
+    *,
+    archive_mode=None,
+    entry=None,
+):
+    from . import daily_archive, daily_resolution
+
+    if archive_mode is not None:
+        require(archive_mode == "verify_full")
+        return await daily_archive.verify(
+            hub, host, endpoints, identifier, arguments, client, entry
+        )
     with hub.db() as db:
         s, ep, action = resolve(db, host, endpoints, identifier, arguments)
     if ep.provider == "custom":
@@ -945,6 +981,11 @@ async def read(hub, host, endpoints, identifier, arguments, client=remote):
         "resource": ep.resource,
         "action": action,
         "result": scoped_output(hub, host, s["id"], result),
+        **(
+            {"evidence": daily_resolution.archive(action, arguments, result)}
+            if action in ("kb.search", "kb.read_page")
+            else {}
+        ),
     }
 
 

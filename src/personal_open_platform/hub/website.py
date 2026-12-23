@@ -113,7 +113,11 @@ def redirect(path):
 def render(**fields):
     return HTMLResponse(
         env.get_template("website.html").render(
-            pages=view.PAGES,
+            pages={
+                k: v
+                for k, v in view.PAGES.items()
+                if k != "daily-project" or fields.get("daily_enabled")
+            },
             labels=a.LABELS,
             project_rights=view.PROJECT,
             memory_rights=view.MEMORY,
@@ -216,13 +220,15 @@ class Site:
         require("platform.use" in scopes, "role_required", 403)
         return user["owner"], scopes, until
 
-    def page(self, token, tab, q="", **kw):
-        data = view.snapshot(self.hub, self.endpoints, token, tab, q)
+    def page(self, token, tab, q="", *, daily_query=None, **kw):
+        data = view.snapshot(
+            self.hub, self.endpoints, token, tab, q, daily_query=daily_query
+        )
         if tab == "home":
             from .diagnostics import personal
 
             data["diagnostic_rows"] = personal(self.hub, data["user"]["owner"])
-        if self.memory_console:
+        if self.memory_console and tab != "daily-project":
             console_memory.decorate(self, token, data)
         return render(**data, memory_console=self.memory_console, **kw)
 
@@ -321,6 +327,12 @@ class Site:
         op = f.get("op")
         tab = f.get("tab", "home")
         require(tab in view.PAGES)
+        if op != "logout" and (tab == "daily-project" or (op or "").startswith("dp_")):
+            from . import console_daily
+
+            require(tab == "daily-project" and (op or "").startswith("dp_"))
+            owner, _, until = self.verify(token, f.get("csrf", ""))
+            return console_daily.action(self, token, owner, f, until)
         if op in ("disable", "enable"):
             csrf = f.get("csrf", "")
             owner, _, _ = self.verify(token, csrf)
@@ -706,6 +718,14 @@ def create_site(
     @app.get("/console/{tab}")
     def console(request: Request, tab: str = "home", q: str = ""):
         site.verify(token(request))
+        if tab == "daily-project":
+            from . import console_daily
+
+            return site.page(
+                token(request),
+                tab,
+                daily_query=console_daily.query(request.query_params),
+            )
         return site.page(token(request), tab, q[:128])
 
     @app.post("/login")

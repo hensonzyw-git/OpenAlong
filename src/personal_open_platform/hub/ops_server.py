@@ -355,6 +355,13 @@ class Ledger:
             and grant["expires"] > now
         )
         check(req["grant"] is None)
+        if action == "upgrade-schema":
+            check(
+                req["target"]
+                and grant["target"] == req["target"]
+                and not filters
+                and not req["principal"]
+            )
         if action in ops.ACCOUNT:
             check(ops.IDENT.fullmatch(req["principal"]) and req["target"])
         else:

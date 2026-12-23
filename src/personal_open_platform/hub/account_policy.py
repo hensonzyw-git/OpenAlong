@@ -253,6 +253,10 @@ def transition(db, owner):
             label = target
             service = None
             if kind == "project":
+                from .store import is_daily_project
+
+                if is_daily_project(db, target):
+                    continue
                 rowp = db.execute(
                     "SELECT title FROM projects WHERE owner=? AND id=?", (owner, target)
                 ).fetchone()

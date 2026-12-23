@@ -18,6 +18,7 @@ PAGES = {
     "home": "概览",
     "agents": "Agent 连接",
     "projects": "项目历史",
+    "daily-project": "日常项目",
     "memory": "个人记忆",
     "services": "我的服务与任务",
     "protection": "版本与数据保护",
@@ -125,7 +126,7 @@ def available(hub, endpoints, owner):
     ]
 
 
-def snapshot(hub, endpoints, token, tab, q=""):
+def snapshot(hub, endpoints, token, tab, q="", *, daily_query=None):
     require(tab in PAGES, "not_found", 404)
     with hub.db() as db:
         user = a.session(db, token, admin=tab == "admin")
@@ -137,6 +138,22 @@ def snapshot(hub, endpoints, token, tab, q=""):
             "now": now(),
             "endpoint": hub.continuous.resource,
         }
+        from . import daily_project, daily_schema
+
+        data["daily_enabled"] = (
+            daily_schema.installed(db)
+            and hub.continuous.multi
+            and daily_project.allowed_account(db, hub.continuous, owner)
+        )
+        if tab == "daily-project":
+            from . import console_daily
+
+            data.update(
+                console_daily.snapshot(
+                    db, hub, owner, daily_query or {"view": "list", "page": 1}
+                )
+            )
+            return data
         if tab == "protection":
             from .release_info import release_info
 
@@ -180,6 +197,8 @@ def snapshot(hub, endpoints, token, tab, q=""):
         if tab in ("projects", "agents"):
             data["projects"] = []
             for p in db.execute("SELECT * FROM projects WHERE owner=?", (owner,)):
+                if projects.is_daily_project(db, p["id"]):
+                    continue
                 approvals, source = (
                     projects.reviews(hub, db, p["id"])
                     if tab == "projects"

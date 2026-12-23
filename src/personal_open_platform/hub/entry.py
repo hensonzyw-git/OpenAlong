@@ -14,7 +14,8 @@ from mcp.server.lowlevel.helper_types import ReadResourceContents
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.concurrency import run_in_threadpool
 
-from . import memory, projects, review_access, review_mcp, services
+from . import daily_tools, memory, projects, review_access, review_mcp, services
+from .daily_project import OAUTH
 from .mcp import AuthorizationError, bearer_challenge, protected_resource_metadata
 from .release_info import PRODUCT_VERSION, RELEASE_HEADER, release_info
 from .services import obj
@@ -63,7 +64,7 @@ TOOLS = {
         True,
     ),
     "execute_read_tool": (
-        "只读调用已选服务。严格按发现结果中 input 的参数要求填写 arguments。",
+        "只读调用已选服务。严格按发现结果中 input 的参数要求填写 arguments。接续时同时核验已授权来源，说明版本、时间和范围。旧归档不代表最新稿，摘要或部分正文不能还原全文。",
         obj(OP, list(OP)),
         True,
     ),
@@ -232,9 +233,27 @@ def definitions(hub, host, endpoints):
 
 
 async def dispatch(
-    hub, host, endpoints, name, data, client, *, review_origin=None, portal=None
+    hub,
+    host,
+    endpoints,
+    name,
+    data,
+    client,
+    *,
+    review_origin=None,
+    portal=None,
+    entry=None,
 ):
+    if name.startswith("daily_project_"):
+        return daily_tools.dispatch(hub, host, endpoints, name, data, entry)
     info = definitions(hub, host, endpoints).get(name)
+    if (
+        info
+        and name == "execute_read_tool"
+        and entry == OAUTH
+        and "archive_mode" in data
+    ):
+        info = archive_info(info)
     require(info, "unknown_or_denied_tool", 403)
     if name == "project.append" and isinstance(data, dict):
         require("mode" in data, "missing_project_append_mode", 400)
@@ -284,7 +303,14 @@ async def dispatch(
         )
     if name == "execute_read_tool":
         return await services.read(
-            hub, host, endpoints, data["action_id"], data["arguments"], client
+            hub,
+            host,
+            endpoints,
+            data["action_id"],
+            data["arguments"],
+            client,
+            archive_mode=data.get("archive_mode"),
+            entry=entry,
         )
     return await services.submit(
         hub,
@@ -297,7 +323,23 @@ async def dispatch(
     )
 
 
+def archive_info(info):
+    return (
+        info[0] + " 归档全文可用 archive_mode=verify_full 从头核验。",
+        obj({**OP, "archive_mode": {"const": "verify_full"}}, OP),
+        True,
+    )
+
+
 def business_success(name, result):
+    if name in daily_tools.DAILY_PROJECT_TOOLS:
+        if name in ("daily_project_submit", "daily_project_deliver"):
+            return result.get("status") == "committed" and not result.get("replayed")
+        return {
+            "daily_project_search": bool(result.get("matches")),
+            "daily_project_read": bool(result.get("body")),
+            "daily_project_context": bool(result.get("messages")),
+        }.get(name, False)
     if name in {
         "recall_memory",
         "project.list",
@@ -322,7 +364,16 @@ def business_success(name, result):
 
 
 async def execute(
-    hub, host, endpoints, name, data, client, *, review_origin=None, portal=None
+    hub,
+    host,
+    endpoints,
+    name,
+    data,
+    client,
+    *,
+    review_origin=None,
+    portal=None,
+    entry=None,
 ):
     ref = uid()
     started = monotonic()
@@ -336,11 +387,16 @@ async def execute(
             data,
             client,
             review_origin=review_origin,
+            entry=entry,
             portal=portal,
         )
         status = 200
     except Fault as e:
         result = {"error": e.code}
+        if name == "execute_read_tool" and e.code == "source_unavailable":
+            from .daily_resolution import evidence
+
+            result["evidence"] = evidence("unreadable")
         status = e.status
     except Exception as e:  # noqa: BLE001 -- upstream messages must not be echoed to callers.
         from .diagnostics import failure
@@ -350,6 +406,7 @@ async def execute(
     action = (
         name
         if name in TOOLS
+        or name in daily_tools.DAILY_PROJECT_TOOLS
         or name == "project.create"
         or any(
             name in entries
@@ -358,7 +415,10 @@ async def execute(
         else "unrecognized"
     )
     used = status == 200 and business_success(name, result)
-    outcome = result.get("error", "ok")
+    outcome = result.get(
+        "error",
+        result.get("status", "ok") if name in daily_tools.DAILY_PROJECT_TOOLS else "ok",
+    )
     if (
         "provider" in result
         and "result" in result
@@ -462,10 +522,19 @@ def mcp_manager(hub, endpoints, client, memory_only, portal_for, server_name):
         available = definitions(hub, host, endpoints)
         portal = portal_for(host)
         if portal is not None:
+            entry = server.request_context.request.scope.get("pop.entry")
+            special = daily_tools.available(hub, host, entry)
+            if special and "execute_read_tool" in available:
+                available["execute_read_tool"] = archive_info(
+                    available["execute_read_tool"]
+                )
             return {
-                alias: available[name]
-                for alias, name in portal.items()
-                if name in available
+                **special,
+                **{
+                    alias: available[name]
+                    for alias, name in portal.items()
+                    if name in available
+                },
             }
         if memory_only:
             return {
@@ -568,7 +637,7 @@ def mcp_manager(hub, endpoints, client, memory_only, portal_for, server_name):
                 hub, host, endpoints, client, name, arguments, metadata
             )
         portal = portal_for(host)
-        if portal is not None:
+        if portal is not None and not name.startswith("daily_project_"):
             if name not in portal:
                 from .diagnostics import record
 
@@ -591,6 +660,7 @@ def mcp_manager(hub, endpoints, client, memory_only, portal_for, server_name):
             arguments,
             client,
             review_origin=metadata.get("openalong/origin"),
+            entry=server.request_context.request.scope.get("pop.entry"),
             portal=portal,
         )
         blocks = []
@@ -606,6 +676,50 @@ def mcp_manager(hub, endpoints, client, memory_only, portal_for, server_name):
         )
 
     return StreamableHTTPSessionManager(server, json_response=True, stateless=True)
+
+
+async def bounded_receive(request, receive):
+    limit = 4 * 1024**2
+    lengths = request.headers.getlist("content-length")
+    require(
+        len(lengths) <= 1
+        and all(len(v) <= 20 and v.isascii() and v.isdecimal() for v in lengths),
+        "invalid_length",
+        400,
+    )
+    size = int(lengths[0]) if lengths else None
+    require(size is None or size <= limit, "request_too_large", 413)
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        require(not size, "invalid_length", 400)
+        return receive
+    require(
+        all(
+            v.lower() == "identity" for v in request.headers.getlist("content-encoding")
+        ),
+        "unsupported_encoding",
+        415,
+    )
+    body = bytearray()
+    while True:
+        event = await receive()
+        if event["type"] == "http.disconnect":
+            return None
+        chunk = event.get("body", b"")
+        require(len(body) + len(chunk) <= limit, "request_too_large", 413)
+        body.extend(chunk)
+        if not event.get("more_body"):
+            break
+    require(size is None or size == len(body), "invalid_length", 400)
+    sent = False
+
+    async def replay():
+        nonlocal sent
+        if sent:
+            return await receive()
+        sent = True
+        return {"type": "http.request", "body": bytes(body), "more_body": False}
+
+    return replay
 
 
 def create_entry(
@@ -796,7 +910,16 @@ def create_entry(
                     404,
                 )
                 return hub.continuous.authenticate_muse(token)
-            return hub.continuous.authenticate(token)
+            result = hub.continuous.authenticate(token)
+            if (
+                complete
+                and not personal_service
+                and hub.continuous.multi
+                and aud == "hub"
+                and request.scope["path"] == "/mcp/"
+            ):
+                request.scope["pop.entry"] = OAUTH
+            return result
         if aud in verifiers and (
             complete or personal_service or not token.startswith("pop_host_")
         ):
@@ -853,6 +976,15 @@ def create_entry(
                 )
                 host = await run_in_threadpool(identify, req, self.audience)
                 scope["pop.host"] = host
+                require(
+                    not scope["path"].startswith("/tools/daily_project_"),
+                    "unavailable_tool",
+                    404,
+                )
+                receive = await bounded_receive(req, receive)
+                if receive is None:
+                    return
+                req = Request(scope, receive)
 
             except (Fault, AuthorizationError) as e:
                 headers = getattr(e, "headers", None) or (
@@ -887,6 +1019,7 @@ def create_entry(
                                 "read_only", 403, owner=host.owner, operation=name
                             )(scope, receive, send)
                         name = portal[name]
+                    require(not name.startswith("daily_project_"))
                     if memory_only and name not in ("recall_memory", "save_memory"):
                         return await reject(
                             "unavailable_tool", 403, owner=host.owner, operation=name

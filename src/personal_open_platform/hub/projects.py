@@ -9,7 +9,17 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from . import project_history, project_index
 from .account_policy import proactive
 from .project_history import serialize
-from .store import active, clean, encode, now, permissions, require, uid
+from .store import (
+    active,
+    clean,
+    encode,
+    is_daily_project,
+    now,
+    permissions,
+    require,
+    require_regular_project,
+    uid,
+)
 
 
 def create(hub, owner, title, goal, stage, *, git_reviews=False):
@@ -26,6 +36,7 @@ def create(hub, owner, title, goal, stage, *, git_reviews=False):
 
 def update(hub, owner, project, goal, stage):
     with hub.db(True) as db:
+        require_regular_project(db, project)
         require(
             db.execute(
                 "UPDATE projects SET goal=?,stage=? WHERE owner=? AND id=?",
@@ -39,6 +50,7 @@ def approve(
 ):
     decision = uid()
     with hub.db(True) as db:
+        require_regular_project(db, project)
         require(
             db.execute(
                 "SELECT 1 FROM projects p JOIN records r ON p.id=r.project WHERE p.owner=? AND p.id=? AND r.id=?",
@@ -92,6 +104,7 @@ def uses_git(db, project):
 
 def reviews(hub, db, pid):
     """Read only the selected project's dedicated, owner-managed review source."""
+    require_regular_project(db, pid)
     if not uses_git(db, pid):
         rows = db.execute(
             "SELECT * FROM decisions WHERE project=? ORDER BY rowid", (pid,)
@@ -155,6 +168,7 @@ def reviews(hub, db, pid):
 
 
 def context(db, p, approvals, source, topic=None):
+    require_regular_project(db, p["id"])
     rows = [
         item
         for item in approvals
@@ -196,6 +210,8 @@ def context(db, p, approvals, source, topic=None):
 def list_projects(db, host, enabled, writable):
     items = []
     for row in db.execute("SELECT * FROM projects WHERE owner=?", (host.owner,)):
+        if is_daily_project(db, row["id"]):
+            continue
         pid = row["id"]
         rights = permissions(db, host, "project", pid)
         if not {"read", "project.list"} & rights:
@@ -235,6 +251,7 @@ def project_call(hub, host, tool, data):
         if tool == "project.list":
             return list_projects(db, host, enabled, writable)
         pid = data["project_id"]
+        require_regular_project(db, pid)
         allowed = permissions(db, host, "project", pid)
         require(
             ("append" if write else "read") in allowed or (granular and tool in allowed)
@@ -313,6 +330,7 @@ def project_call(hub, host, tool, data):
 
 def export_project(hub, owner, pid):
     with hub.db() as db:
+        require_regular_project(db, pid)
         p = db.execute(
             "SELECT * FROM projects WHERE id=? AND owner=?", (pid, owner)
         ).fetchone()

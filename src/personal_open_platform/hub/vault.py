@@ -122,6 +122,9 @@ def _groups(db):
     profile = schema.inspect(db)
     check(db.execute("PRAGMA foreign_key_check").fetchone() is None)
     memory.check_integrity(db)
+    from . import daily_schema
+
+    daily_schema.check_integrity(db)
     return schema.partition(schema.read(db, profile))
 
 
@@ -273,6 +276,15 @@ def open_db(data, key, *, instance, generation, purpose):
 # Stable keyed identifiers let the external ledger recognize removals,
 # permission changes and terminal task states without holding titles or bodies.
 TRACKED = {
+    "daily_projects": ("owner",),
+    "daily_access": ("project", "host"),
+    "daily_versions": ("id",),
+    "daily_branch_resolutions": ("version", "superseded_tip"),
+    "daily_model_grants": ("owner",),
+    "daily_model_runtime": ("owner",),
+    "daily_jobs": ("id",),
+    "daily_attempts": ("id",),
+    "daily_tombstones": ("id",),
     "memories": ("id",),
     "projects": ("id",),
     "records": ("id",),
@@ -294,6 +306,9 @@ TRACKED = {
     "model_scopes": ("id",),
 }
 AUTHORITY = {
+    "daily_projects",
+    "daily_access",
+    "daily_model_grants",
     "domain",
     "members",
     "hosts",
