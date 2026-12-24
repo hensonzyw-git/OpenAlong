@@ -938,7 +938,12 @@ def create_entry(
             return hub.authenticate(None, aud, claims)
         return hub.authenticate(token, aud)
 
-    release_sequence = release_info()["sequence"]
+    web = (continuous or {}).get("web") or {}
+    release_sequence = (
+        release_info(resource=origin + "/mcp/", origin=web.get("origin"))["sequence"]
+        if "hub" in audiences
+        else None
+    )
 
     class Guard:
         def __init__(self, audience):
@@ -1051,6 +1056,7 @@ def create_entry(
             async def signal(message):
                 if (
                     release_sequence
+                    and self.audience == "hub"
                     and message["type"] == "http.response.start"
                     and 200 <= message["status"] < 300
                 ):

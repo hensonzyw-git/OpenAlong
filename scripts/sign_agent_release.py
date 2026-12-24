@@ -1,14 +1,16 @@
 """Offline publisher. Keep private keys outside the immutable public output tree."""
 
 import argparse
+import io
 import os
 import time
+import zipfile
 from pathlib import Path
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
-from personal_open_platform.hub import agent_setup
+from personal_open_platform.hub import agent_setup, daily_rules
 from personal_open_platform.hub import plugin_update as update
 from personal_open_platform.hub.release_info import NOTES, PRODUCT_VERSION, release_date
 from personal_open_platform.hub.setup_site import all_assets
@@ -78,6 +80,39 @@ def trust_set(
     return {"root.pem": pem.encode(), "trust.json": data, "trust.sig": signature}
 
 
+def verify_versions(assets, resource):
+    """Verify final bytes before signing, including the manually imported plugins."""
+    script = assets["openalong.py"]
+    values = agent_setup.source_values(script)
+    bridge = io.BytesIO(assets[agent_setup.CONNECTOR])
+    if not (
+        PRODUCT_VERSION
+        == agent_setup.VERSION
+        == daily_rules.DAILY_VERSION
+        == values.get("VERSION")
+        == values.get("DAILY_VERSION")
+        and agent_setup.bridge_origin(bridge) == (resource, PRODUCT_VERSION)
+    ):
+        raise ValueError("release_version_mismatch")
+    for host in agent_setup.EXPORT:
+        with zipfile.ZipFile(io.BytesIO(assets[f"openalong-{host}.zip"])) as bundle:
+            names = bundle.namelist()
+            (plugin,) = (name for name in names if name.endswith("/plugin.json"))
+            if (
+                update.unique_json(bundle.read(plugin))["version"] != PRODUCT_VERSION
+                or bundle.read(str(Path(plugin).parent.parent / "openalong.py"))
+                != script
+            ):
+                raise ValueError("release_version_mismatch")
+            if host != "qwenwork":
+                (market,) = (
+                    name for name in names if name.endswith("/marketplace.json")
+                )
+                entries = update.unique_json(bundle.read(market))["plugins"]
+                if len(entries) != 1 or entries[0]["version"] != PRODUCT_VERSION:
+                    raise ValueError("release_version_mismatch")
+
+
 def make_release(
     trust_files,
     trusted_root,
@@ -103,6 +138,7 @@ def make_release(
     )
     kid = update.fingerprint(public(signer.public_key()))
     assets = all_assets(origin, resource, root)
+    verify_versions(assets, resource)
     files = update.describe_assets(assets)
     item = {
         "format": "openalong-release/1",

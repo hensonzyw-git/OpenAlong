@@ -14,8 +14,9 @@ from pathlib import Path
 
 if __package__:
     from . import plugin_update as updates
+    from .release_info import PRODUCT_VERSION
 
-DAILY_VERSION = "0.3.5"
+DAILY_VERSION = PRODUCT_VERSION
 DAILY_GENERATION = 4
 DAILY_HOSTS = ("codex", "claude", "antigravity", "grok-build")
 LOOKUP_RULES = """### 找回以前的文稿和素材

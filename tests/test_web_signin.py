@@ -59,17 +59,17 @@ def test_public_landing_and_same_origin_assets(domain):
 
 
 def test_home_changelog_for_guests_and_members(domain, monkeypatch):
-    monkeypatch.setattr(release_info, "PRODUCT_VERSION", "0.3.6")
+    monkeypatch.setattr(release_info, "PRODUCT_VERSION", "0.3.10")
     item = {
-        "product": "0.3.6",
+        "product": "0.3.10",
         "issued": 1797955320,
-        "package": "0.3.4",
+        "package": "0.3.10",
         "origin": ROOT,
         "resource": domain.resource,
         "notes": "publisher-only",
         "history": [
             {"version": f"0.3.{n}", "date": "2026-12-21", "notes": "internal-only"}
-            for n in range(6)
+            for n in range(10)
         ],
     }
     assets = {"openalong.py": b"installer", setup_site.BRIDGE: b"bridge"}
@@ -92,15 +92,15 @@ def test_home_changelog_for_guests_and_members(domain, monkeypatch):
         zh = web.get("/?lang=zh", follow_redirects=True).text
         assert "Changelog" in en and "版本更新记录" not in en
         assert "版本更新记录" in zh and "Changelog" not in zh
-        assert "plugin 0.3.4, no update is needed" in en
-        assert "已装 0.3.4 插件的用户无需升级" in zh
+        assert "One version now covers" in en
+        assert "统一版本号" in zh
         for page in (en, zh):
             assert "publisher-only" not in page and "internal-only" not in page
             assert 'datetime="2026-12-22"' in page
             latest, older = page.split('id="changelog"')[1].split("<details>")
-            assert "OpenAlong 0.3.6" in latest and "OpenAlong 0.3.5" not in latest
-            assert older.count("<time ") == 6
-            assert older.index("OpenAlong 0.3.5") < older.index("OpenAlong 0.3.0")
+            assert "OpenAlong 0.3.10" in latest and "OpenAlong 0.3.9" not in latest
+            assert older.count("<time ") == 10
+            assert older.index("OpenAlong 0.3.9") < older.index("OpenAlong 0.3.0")
             assert (
                 "控制台查看完整更新说明" not in page
                 and "full release notes" not in page
@@ -112,7 +112,7 @@ def test_changelog_filters_history_without_changing_the_manifest(monkeypatch):
     release = {
         "product": "0.3.11",
         "issued": 1797955320,
-        "package": "0.3.4",
+        "package": "0.3.11",
         "history": [
             {"version": version, "date": day, "notes": "private"}
             for version, day in (
@@ -128,6 +128,7 @@ def test_changelog_filters_history_without_changing_the_manifest(monkeypatch):
         ],
     }
     original = json.dumps(release)
+    assert not release_info.public_changelog({**release, "package": "0.3.4"})
     rows = release_info.public_changelog(release)
     assert json.dumps(release) == original
     assert [(r["version"], r["date"]) for r in rows] == [
@@ -140,7 +141,7 @@ def test_changelog_filters_history_without_changing_the_manifest(monkeypatch):
     assert "无需升级" not in rows[-1]["zh"] and "no update" not in rows[-1]["en"]
     monkeypatch.setattr(release_info, "PRODUCT_VERSION", "0.3.6")
     assert not release_info.public_changelog(release)
-    release.update(product="0.3.6", package="0.3.5", history=[])
+    release.update(product="0.3.6", package="0.3.6", history=[])
     single = release_info.public_changelog(release)
     html = website.render(signed_in=True, changelog=single, zh=True).body.decode()
     assert (

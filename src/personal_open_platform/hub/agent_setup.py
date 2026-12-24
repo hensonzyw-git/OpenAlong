@@ -29,7 +29,7 @@ if __package__:
     from . import daily_rules
     from . import plugin_update as updates
 
-VERSION = "0.3.6"
+VERSION = daily_rules.DAILY_VERSION
 PLUGIN_DESCRIPTION = "OpenAlong · 跨端找回文稿和素材，接续项目，使用个人记忆和服务"
 WEB = ""
 ROOT_PEM = ""
@@ -639,6 +639,7 @@ def installer_bytes(web=None, resource=None, root=None, connector_sha256=None):
         ("ROOT_PEM", root),
         ("CONNECTOR_SHA256", connector_sha256),
         ("VERSION", VERSION),
+        ("DAILY_VERSION", VERSION),
     ):
         if value is not None:
             script = re.sub(
@@ -848,6 +849,7 @@ def source_values(raw):
             key = getattr(statement.targets[0], "id", None)
             if key in (
                 "VERSION",
+                "DAILY_VERSION",
                 "WEB",
                 "URL",
                 "ORIGIN",
@@ -1051,10 +1053,12 @@ def update_summary(host, receipt):
             "policy", "remind"
         ),
         "updates": last.get("result", "unchecked")
-        if receipt.get("publisher")
+        if ROOT_PEM and receipt.get("publisher") == ROOT_PEM
         else "trust_not_established",
         "last_success": last.get("last_success"),
+        "expires": last.get("expires"),
         "available_version": last.get("package"),
+        "bridge_active": bool(last.get("staged") and last.get("bridge_active")),
         "loaded_version": observed.get("version"),
         "observed_at": observed.get("at"),
         "verified_version": observed.get("verified"),
@@ -1069,7 +1073,8 @@ def update_summary(host, receipt):
 
 def recovery_step(host):
     return (
-        "重载后用原连接只读核对。若客户端仍无法加载新版，请退出该客户端，"
+        "重载后用原连接只读核对，再从原实例更新包执行 "
+        f"update --host {host} 恢复。若客户端仍无法加载新版，请退出该客户端，"
         f"从本次更新包执行 uninstall --host {host} 后按原实例说明重新安装。"
         "不要重放业务请求。"
     )
@@ -1161,15 +1166,24 @@ def check_updates(host, receipt, *, event=None, hint=0):
     last = updates.read_update_file(status)
     # Executable paths come only from this session's verified package.
     last.pop("candidate", None)
-    advance = hint > max(last.get("sequence", 0), last.get("hint", 0))
     recent = now - last.get("checked", 0)
+    # Only repeated bridge traffic may reuse a successful check. A fresh
+    # session (even with a busy bridge) and recovery after failure always check.
     if (
-        event
-        and not advance
-        and 0 <= recent < (300 if last.get("result") == "unknown" else 86400)
-    ) and not (event == "start" and policy_auto(folder) and last.get("staged")):
+        event == "bridge"
+        and last.get("result")
+        in ("current", "required", "available", "review_required")
+        and hint <= last.get("sequence", 0)
+        and now < (last.get("expires") or 0)
+        and 0 <= recent < 300
+        and not (
+            last.get("result") == "available"
+            and not last.get("staged")
+            and policy_auto(folder)
+        )
+    ):
         return last
-    last.update(checked=now, hint=max(hint, last.get("hint", 0)))
+    last.update(checked=now, bridge_active=False)
     try:
         live = updates.latest_release(WEB, URL, ROOT_PEM, folder / "ledger.json")
         old = updates.version_tuple(receipt["version"])
@@ -1181,7 +1195,7 @@ def check_updates(host, receipt, *, event=None, hint=0):
         compatible = compatible_update(receipt, live)
         result = (
             "current"
-            if old == new
+            if old == new and compatible
             else "required"
             if old < updates.version_tuple(live["min_package"])
             else "available"
@@ -1190,6 +1204,7 @@ def check_updates(host, receipt, *, event=None, hint=0):
         )
         last.update(
             sequence=live["sequence"],
+            expires=live["expires"],
             package=live["package"],
             result=result,
             last_success=now,
@@ -1214,6 +1229,7 @@ def check_updates(host, receipt, *, event=None, hint=0):
                 path = stage / name
                 if (
                     path.is_symlink()
+                    or path.stat().st_size != desc["size"]
                     or updates.sha256_hex(path.read_bytes()) != desc["sha256"]
                 ):
                     raise ValueError("component_checksum_mismatch")
@@ -1245,21 +1261,129 @@ def check_updates(host, receipt, *, event=None, hint=0):
         raise
 
 
+def rule_notice(host, rules):
+    status = rules["status"]
+    if rules.get("paused"):
+        return "paused", "日用规则已暂停，继续保留当前内容。"
+    if status == "review_required":
+        key = f"review:{rules['available_generation']}"
+        message = "新规则待你确认，当前继续沿用原规则。"
+    elif rules.get("pending") or status in (
+        "needs_attention",
+        "conflict",
+        "downgrade",
+        "same_version_conflict",
+    ):
+        key, message = "conflict", "日用规则未完成更新，请核对本机文件。"
+    elif status == "update_available":
+        key, message = "update", "日用规则尚未更新。"
+    else:
+        return None, None
+    return key, message + f"用 rules --host {host} --operation preview 查看变化。"
+
+
+def local_status(report):
+    host = report["host"]
+    installed = report["installed_version"]
+    rules = report["daily_rules"]
+    action, message = rule_notice(host, rules)
+    if report.get("pending"):
+        return "needs_attention", report["recovery"]
+    if report["status"] == "not_installed":
+        return "not_installed", "未安装本地插件，保留已有连接。"
+    if (
+        not report["plugin_enabled"]
+        or report["status"] == "incomplete"
+        or report.get("updates")
+        in (
+            "required",
+            "review_required",
+            "original_source_required",
+            "trust_not_established",
+            "different_instance",
+        )
+    ):
+        return "needs_attention", "请核对本端启用状态、原实例和更新要求。"
+    if action and action != "update":
+        return "needs_attention", message
+    if report.get("bridge_active"):
+        return "bridge_active", bridge_step(host)
+    if report.get("updates") == "available":
+        return "update_available", "请核对本端更新设置和安装进度。"
+    if action == "update":
+        return "update_available", message
+    if report.get("loaded_version") and report["loaded_version"] != installed:
+        return "reload_required", "请重载客户端，在新会话核实。"
+    if report.get("updates") == "unknown":
+        return "pending_verification", "请核对网络和原实例签名，再检查更新。"
+    if (
+        report.get("updates") == "current"
+        and report.get("last_success")
+        and (report.get("expires") or 0) > time.time()
+        and report.get("available_version") == installed == VERSION
+        and report.get("loaded_version") == report.get("verified_version") == installed
+        and not report.get("bridge_doctor_exit")
+        and (
+            rules["status"] == "unmanaged"
+            or rules["status"] == "managed"
+            and rules["installed_version"] == rules["loaded_version"] == installed
+        )
+    ):
+        return "current", "已是最新。"
+    return "pending_verification", "生效情况待核验，请核对原连接的只读调用和适用规则。"
+
+
 def notify_update(host):
     directory = instance_home(host)
     seen = directory / "notified.json"
     with updates.update_lock(directory / "notice.lock"):
-        last = updates.read_update_file(directory / "last.json")
-        if last.get("result") not in ("required", "available", "review_required"):
-            return None
-        latest = last["package"]
-        if latest == VERSION or latest == updates.read_update_file(seen).get("package"):
-            return None
-        updates.version_tuple(latest)
-        updates.atomic_json(seen, {"package": latest})
-        if last.get("staged") and last.get("bridge_active"):
-            return f"OpenAlong 本地插件 {latest} 已暂存。" + bridge_step(host)
-        return f"OpenAlong 本地插件 {latest} 已发布。请在本机检查更新，核对权限与重载要求。"
+        previous = updates.read_update_file(seen)
+        current, messages = {}, []
+        marker = update_home(host) / "transaction.json"
+        pending = marker.exists()
+        if pending:
+            # Activation may have completed between observing the marker
+            # and taking the lock. Leave active installers undisturbed.
+            try:
+                with updates.update_lock(marker.parent / "installer.lock"):
+                    pending = marker.exists()
+            except ValueError as exc:
+                if str(exc) == "update_busy":
+                    return None
+                raise
+        if pending:
+            current["transaction"] = VERSION
+            if previous.get("transaction") != VERSION:
+                messages.append("本地更新中断。" + recovery_step(host))
+        else:
+            action, message = rule_notice(host, rule_report(host))
+            if action:
+                current["rule"] = action
+                if previous.get("rule") != action:
+                    messages.append(message)
+            last = updates.read_update_file(directory / "last.json")
+            state = last.get("result")
+            if state == "unknown":
+                current["check_failed"] = True
+                if not previous.get("check_failed"):
+                    messages.append("更新核验未完成，请核对网络和原实例签名。")
+            if state in ("required", "available", "review_required"):
+                latest = last["package"]
+                updates.version_tuple(latest)
+                busy = bool(last.get("staged") and last.get("bridge_active"))
+                current["plugin"] = [latest, state, busy]
+                if previous.get("plugin") != current["plugin"]:
+                    messages.append(
+                        "新版已暂存。" + bridge_step(host)
+                        if busy
+                        else "请在本机检查更新，核对权限与重载要求。"
+                    )
+        if current != previous:
+            updates.atomic_json(seen, current)
+        if messages:
+            version = current["plugin"][0] if "plugin" in current else VERSION
+            return f"OpenAlong {version} " + "".join(messages)
+        return None
 
 
 @contextmanager
@@ -1306,12 +1430,11 @@ def run_background(host, event, hint=0):
             except ValueError as exc:
                 if str(exc) != "update_busy_bridge":
                     raise
-                # Check/download at normal intervals, without launching an
-                # installer until all bridge users have left.
-                event = "bridge"
+                # Check now, but don't launch an installer while in use.
+                event = "busy_start"
         result = check_updates(host, receipt, event=event, hint=hint)
         if (
-            event == "bridge"
+            event in ("bridge", "busy_start")
             and result.get("staged")
             and not result.get("bridge_active")
         ):
@@ -1328,6 +1451,29 @@ def run_background(host, event, hint=0):
             check=True,
             timeout=110,
         )
+    elif (
+        result.get("result") == "current"
+        and policy_auto(path)
+        and rule_report(host)["status"] == "update_available"
+    ):
+        # A previous installation can have finished before its rule write.
+        # Reacquire in installer order. A cached "current" never authorizes a write.
+        with (
+            updates.update_lock(update_home(host) / "installer.lock"),
+            updates.update_lock(update_home(host) / "check.lock"),
+        ):
+            live = updates.latest_release(WEB, URL, ROOT_PEM, path / "ledger.json")
+            if (
+                live["package"] != VERSION
+                or live["bundle"] != receipt.get("bundle")
+                or not compatible_update(receipt, live)
+                or live["files"]["openalong.py"]["sha256"]
+                != updates.sha256_hex(Path(__file__).read_bytes())
+            ):
+                return False
+            if rule_report(host, follow=receipt)["status"] == "needs_attention":
+                return False
+    return result.get("result") not in (None, "unknown") and result["sequence"] >= hint
 
 
 def observe_hook(host, data):
@@ -1572,10 +1718,13 @@ def lifecycle(
         )
         if action == "doctor":
             result["daily_rules"] = rule_report(host)
+            result["local_status"], result["next"] = local_status(result)
         elif action == "update" and automatic and result["status"] == "updated":
             # An authenticated automatic update has activated the plugin. The
             # separately consented rules may still need review or a manual retry.
-            result["daily_rules"] = rule_report(host, follow=True)
+            result["daily_rules"] = rule_report(
+                host, follow=read_config(base / host / "receipt.json")
+            )
         return result
 
 
@@ -1803,6 +1952,7 @@ def managed_lifecycle(
             {
                 "result": "current",
                 "last_success": int(time.time()),
+                "expires": live["expires"],
                 "notes": live["notes"],
                 "sequence": live["sequence"],
                 "package": VERSION,
@@ -1860,13 +2010,26 @@ def detect():
     }
 
 
-def rule_report(host, *, follow=False):
+def rule_report(host, *, follow=None):
     def allowed():
+        folder = Path.home() / ".openalong/setup" / host
+        if not follow or (update_home(host) / "transaction.json").exists():
+            return False
+        checked_source(folder, host, follow, follow["connection"])
         return (
             bool(WEB and ROOT_PEM)
             and not remote_environment()
             and policy_auto(instance_home(host))
-            and all(client_state(host, Path.home() / ".openalong/setup" / host))
+            and all(client_state(host, folder))
+            and follow.get("host") == host
+            and follow.get("version") == VERSION
+            and follow.get("publisher") == ROOT_PEM
+            and follow.get("client_cli") == shutil.which(host)
+            and existing_mcp(host) == (follow["connection"] == "existing")
+            and read_config(folder / "receipt.json") == follow
+            and hashes(folder) == follow["files"]
+            and follow["files"]["plugins/openalong/openalong.py"]
+            == updates.sha256_hex(Path(__file__).read_bytes())
         )
 
     try:
@@ -1876,7 +2039,7 @@ def rule_report(host, *, follow=False):
             origin=WEB,
             resource=URL,
             publisher=ROOT_PEM,
-            automatic=follow,
+            automatic=bool(follow),
             auto_allowed=allowed if follow else None,
         )
     except (
@@ -2017,8 +2180,7 @@ def main():
         elif a.action == "background":
             if a.host not in NATIVE or not a.event:
                 raise ValueError("invalid_update_target")
-            run_background(a.host, a.event, a.hint)
-            return 0
+            return 0 if run_background(a.host, a.event, a.hint) else 1
         elif a.action == "detect":
             result = detect()
         elif a.action == "discover":
@@ -2086,6 +2248,9 @@ def main():
             else type(exc).__name__
         )
         result = {"status": "incomplete", "reason": error, "action": a.action}
+        if a.action == "doctor":
+            result["local_status"] = "needs_attention"
+            result["next"] = "请从原实例核对本端安装来源及文件，保留个人修改。"
         if error == "update_busy_bridge":
             result["next"] = bridge_step(host)
         elif error == "check_native_plugin_before_recovery":

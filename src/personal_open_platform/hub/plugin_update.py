@@ -358,6 +358,8 @@ def latest_release(origin, resource, root, ledger):
     advance_record(ledger, "trust_version", trust_raw, trust["trust_version"])
     release_raw = update_get(origin, "release.json", MAX_RECORD)
     item = verify_release(release_raw, update_get(origin, "release.sig", 384), trust)
+    # Historical mixed releases remain valid as signed history, never as new targets.
+    check_field(item["product"] == item["package"], "release_version_mismatch")
     advance_record(ledger, "sequence", release_raw, item["sequence"])
     return item
 

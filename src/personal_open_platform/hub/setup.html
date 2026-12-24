@@ -6,7 +6,7 @@
 <title>{{ '连接你的 Agent' if zh else 'Connect your agent' }} · OpenAlong</title>
 <link rel="stylesheet" href="/website.css">
 <link rel="stylesheet" href="/setup.css">
-<script src="/setup.js" defer></script>
+{% if not mismatch %}<script src="/setup.js" defer></script>{% endif %}
 </head>
 <body class="install">
 <header class="mast">
@@ -20,9 +20,15 @@
   {% include 'language.html' %}
 </header>
 <main>
+  {% if mismatch %}
+  <section class="welcome">
+    <h1>{{ '安装和更新已暂停' if zh else 'Setup and updates paused' }}</h1>
+    <p>{{mismatch}}</p>
+  </section>
+  {% else %}
   <section class="welcome">
     <p>{{ '请核对自部署实例的 MCP 地址' if zh else 'Check your instance’s MCP URL' }} <code>{{resource}}</code></p>
-    <small>{{ '服务' if zh else 'SERVER' }} {{product}}　/　{{ '安装包' if zh else 'PACKAGE' }} {{version}}　/　{{ '规则' if zh else 'RULES' }} {{rules_version}}</small>
+    <small>OpenAlong {{version}}</small>
     {% if zh %}
     <h1>换个 Agent，接着做。</h1>
     <p>把下面这句话发给当前 Agent。首次安装、换端和更新都用这一句。已有配置会保留，登录和授权由你确认。首次使用请先<a href="/">登录或凭邀请注册</a>。</p>
@@ -39,9 +45,6 @@
     </div>
   </section>
   <p role="status" id="copied"></p>
-  {% if not supported %}
-  <p class="notice">{{ '分发包与当前规则说明不匹配。请保留原配置，等待兼容包或手动导入规则。' if zh else 'This package does not match the rule guide. Keep your settings. Wait for a compatible package or import rules manually.' }}</p>
-  {% endif %}
   <section class="choices">
     <h2>{{ '需要手动操作？' if zh else 'Need manual steps?' }}</h2>
     <p>{{ '只在当前客户端查看帮助。更改常驻指令前先核对内容，你也可以只连接。完成后，重发原提示词继续检查。' if zh else 'Use the guide for your current client. Review persistent instructions or connect without them. Send the original prompt again to resume.' }}</p>
@@ -63,6 +66,9 @@
         <p>{{intro}}</p>
         {% if k in native %}
         <p>{{ '保留现有连接。仅在本地桥接缺少有效登录时，才需使用 macOS 钥匙串和系统浏览器。' if zh else 'Keep existing connections. Use macOS Keychain and the system browser only when the local bridge needs a login.' }}</p>
+        {% if trust %}
+        <p>{{ '已开启自动更新时，新会话会检查兼容更新，随包桥接也会在通信时接收更新提示。任务忙时先暂存。规则扩大读写范围时，须由你另行确认。' if zh else 'If you enabled automatic updates, new sessions check for compatible releases. The bundled bridge also receives notices during use and stages updates while busy. Rules that expand access need your approval.' }}</p>
+        {% endif %}
         {% if k=='codex' %}
         {% if zh %}
         <p><strong>安装后，请在 Codex 中信任 Hooks。</strong> 桌面 App 直接点输入框旁的 <strong>Review hooks</strong>，或打开 <strong>设置 → Hooks</strong>。使用 Codex CLI 时，在交互会话中输入 <code>/hooks</code>。</p>
@@ -86,7 +92,7 @@
         {% else %}
         <p>{{ '在设置中添加或复用 OpenAlong 远程 MCP，标识为 openalong。保留网址末尾的斜线。只在受信任的凭据输入框登录或填写本端 MCP Key，不发到聊天中。此端不安装本地插件，也没有 Git 补漏。' if zh else 'Add or reuse the OpenAlong remote MCP in settings with ID openalong. Keep the trailing slash. Sign in or enter this connection’s MCP Key only in trusted credential fields, never in chat. This client has no local plugin or Git recovery.' }}</p>
         {% endif %}
-        {% if k in local and supported %}
+        {% if k in local %}
         <details><summary>{{ '用 macOS 安装器检查当前端' if zh else 'Check this client on macOS' }}</summary>
           <p>{{ '需要 Python 3.11 或更高版本、curl 和 shasum。先独立核对原站与发布者指纹。命令仅下载、校验并查看帮助。失败时停止。' if zh else 'Requires Python 3.11 or later, curl and shasum. Verify the original site and publisher fingerprint independently. This command only downloads, verifies and displays help. Stop on failure.' }}</p>
           <pre id="cmd-{{k}}">{{command}}</pre>
@@ -139,8 +145,9 @@
     </div>
   </section>
   <p><a href="/console">{{ '账号读写设置' if zh else 'Account permissions' }}</a> · {{ '主动记录项目和自动保存偏好分别设置，影响所有有效连接。' if zh else 'Project recording and preference saving are separate choices that apply to all active connections.' }}</p>
-  <p class="release-source">{{source}}{% if not trust %}{{ '未建立签名信任，仅支持手动安装。' if zh else 'No signing trust established. Manual installation only.' }}{% endif %}</p>
   <noscript>{{ '请选择上方文字手动复制，或打开安装说明查看各端步骤。' if zh else 'Copy the text above manually or open the setup guide for client instructions.' }}</noscript>
+  {% endif %}
+  <p class="release-source">{{source}}</p>
   <footer>{% if zh %}权限由你在 <a href="/console">Console</a> 统一管理。需要停止某个 Agent 的访问时，请断开它的连接。{% else %}Manage permissions in the <a href="/console">Console</a>. Disconnect an agent to revoke its access.{% endif %}</footer>
 </main>
 </body></html>

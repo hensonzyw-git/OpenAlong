@@ -301,7 +301,9 @@ def test_protection_and_changed_details_invalidate_confirmation(domain):
     assert post(u, "mem_add", topic="合成主题", value="示例内容").status_code == 303
     info = u.http.get("/console/protection")
     assert info.status_code == 200
-    assert f"OpenAlong {PRODUCT_VERSION}" in info.text
+    assert f"<h2>OpenAlong {PRODUCT_VERSION}</h2>" in info.text
+    assert "本地插件分发版本" not in info.text
+    assert "请在各客户端核对实际生效情况" in info.text
     assert "已获授权的服务端可以解密" in info.text
     assert "尚未核实" in info.text and "示例内容" not in info.text
     with domain.hub.db() as db:

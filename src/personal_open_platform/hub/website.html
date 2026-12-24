@@ -133,9 +133,9 @@
 <button>前往服务方授权 ↗</button> <a href="/console/services">取消</a></form></article>
 {% elif tab=='protection' %}
 <h2>OpenAlong {{release.product_version}}</h2>
-<p>{% if release.released %}发布于 {{release.published_at}}{% else %}当前构建尚未核实正式发布记录。{% if release.published_version %}已发布版本 {{release.published_version}}。{% endif %}{% endif %}</p>
+<p>{% if release.released %}发布于 {{release.published_at}}{% else %}当前构建尚未核实正式发布记录。{% if release.published_version %}签名记录与当前构建不匹配，安装和更新已暂停。{% endif %}{% endif %}</p>
 <article><h3>本版变化</h3><p>{{release.notes}}</p>
-<p>本地插件分发版本 {{release.package_version}}。仅使用远程 MCP 时无需更新本地插件。</p>
+<p>这里显示当前实例的版本。请在各客户端核对实际生效情况。仅连接远程 MCP 时无需安装插件，工具清单过旧时再刷新原连接。</p>
 <a href="/install">查看安装说明</a></article>
 {% for item in release.history %}<details><summary>{{item.version}} · {{item.date}}</summary><p>{{item.notes}}</p></details>{% endfor %}
 <h2>我的数据</h2>

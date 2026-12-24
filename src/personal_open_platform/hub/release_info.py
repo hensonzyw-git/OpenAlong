@@ -7,22 +7,16 @@ from functools import lru_cache
 from importlib import metadata
 from pathlib import Path
 
-from . import agent_setup, daily_rules, plugin_update
+from . import plugin_update
 
 RELEASE_HEADER = "OpenAlong-Release"
 NOTES = (
-    "在已授权的连接上，可以按主题找回日常文稿，查看主稿和配套材料。"
-    "搜索覆盖标题、文件名和正文。只找稿无需授权提交或查看过程，也无需开启主动记录。"
-    "多稿交付可以标注文件用途。证据不足时，助手应列出候选供你核对。"
-    "官方实例仅允许实例所有者开启日常项目，其他成员和邀请不变。"
-    "成稿后，助手可提交本次完整可见对话和可编辑正文，其他已授权连接可接着修改。"
-    "助手可能漏交，请以回读结果为准。账号和连接默认关闭，需本人分别授权。未启用付费整理。"
-    "旧实例启用日常项目前需暂停写入并升级存储，升级后不能直接切回旧程序。"
-    f"插件 {agent_setup.VERSION} 和日用规则 {daily_rules.DAILY_VERSION} 分开更新。"
-    "第四代规则增加了只读找稿，升级须本人确认，单独升级插件不会启用。"
-    "首次添加或接管日用规则需本人确认，仅升级插件保留个人指令。"
-    "记忆与项目沿用账号授权，需本人完成的登录、导入和 Hook 审阅按端提示。"
-    "0.1.0 插件需从原实例手动升级一次，已启用的兼容自动更新保留原选择。"
+    "服务、插件和日用规则统一使用一个版本号。本次第四代规则仅同步版本号，正文未变。"
+    "Codex 和 Claude Code 在新会话检查更新，随包桥接也能在通信时发现新版。"
+    "已选自动安装的兼容端会更新插件，并补齐同代托管规则。其他端按安装说明导入或刷新。"
+    "首次托管、跨代升级和 Hook 信任仍需本人确认。仅升级插件保留个人指令。"
+    "0.1.0 插件需从原实例手动升级一次。此前的账号和连接权限不变。"
+    "官方实例的日常项目仍仅限实例所有者试用。旧库启用前须停写并升级存储。"
 )
 
 
@@ -58,6 +52,13 @@ def release_date(issued):
 
 # Public summaries only. A publisher's full notes belong in the Console.
 PUBLIC_SUMMARIES = {
+    "0.3.10": (
+        "服务、插件和日用规则统一版本号。已开启自动更新的 Codex 和 Claude Code 可在新会话跟进，规则跨代仍需确认。",
+        (
+            "One version now covers the server, plugins and daily rules. Codex and Claude Code "
+            "can update on session start when enabled. New rule behavior still requires confirmation."
+        ),
+    ),
     "0.3.9": (
         "在已授权的连接上，可以按主题找回日常文稿和配套材料。跨端找稿无需开启自动提交。",
         (
@@ -134,7 +135,7 @@ PUBLIC_SUMMARIES = {
 
 def public_changelog(release):
     """Project an instance-verified release into public rows without changing the cache."""
-    if not release or release["product"] != PRODUCT_VERSION:
+    if not matches_release(release):
         return []
 
     versions = {PRODUCT_VERSION: release_date(release["issued"])}
@@ -158,9 +159,6 @@ def public_changelog(release):
                 "Sign in to read the full release notes in the Console.",
             ),
         )
-        if version == PRODUCT_VERSION == "0.3.6" and release["package"] == "0.3.4":
-            zh += "已装 0.3.4 插件的用户无需升级。"
-            en += " If you have plugin 0.3.4, no update is needed."
         rows.append({"version": version, "date": versions[version], "zh": zh, "en": en})
     return rows
 
@@ -190,17 +188,25 @@ def distribution(path):
     return release, objects, files
 
 
-def release_info():
+def matches_release(item):
+    return bool(item) and item.get("product") == item.get("package") == PRODUCT_VERSION
+
+
+def release_info(*, resource=None, origin=None):
     path = os.environ.get("OPENALONG_RELEASE_DIR")
     item = distribution(path)[0] if path else {}
-    released = item.get("product") == PRODUCT_VERSION
+    released = (
+        matches_release(item)
+        and (resource is None or item["resource"] == resource)
+        and (origin is None or item["origin"] == origin)
+    )
     return {
         "product_version": PRODUCT_VERSION,
-        "package_version": item.get("package", agent_setup.VERSION),
+        "package_version": item.get("package", PRODUCT_VERSION),
         "released": released,
         "published_version": item.get("product"),
         "published_at": release_date(item["issued"]) if item else None,
         "notes": item["notes"] if released else NOTES,
         "history": item.get("history", []),
-        "sequence": item.get("sequence"),
+        "sequence": item.get("sequence") if released else None,
     }

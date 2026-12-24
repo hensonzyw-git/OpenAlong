@@ -173,14 +173,18 @@ class Bridge:
     def __init__(self, host, folder, vault):
         self.host, self.folder, self.vault = host, folder, vault
         self.hint = self.checked = 0
+        self.worker = None
 
     def check_version(self, hint, *, idle=False):
         if PACKAGE_VERSION == "development":
             return
         current = now()
-        if not idle and hint <= self.hint and current - self.checked < 300:
-            return
-        self.hint, self.checked = max(hint, self.hint), current
+        if not idle and self.worker is not None and hint <= self.hint:
+            # Only a successful signed check can consume the hint. A failed
+            # or skipped attempt must not hide the first request after recovery.
+            status = self.worker.poll()
+            if status is None or (status == 0 and current - self.checked < 300):
+                return
         folder = Path.home() / ".openalong/setup" / self.host
         installer = "plugins/openalong/openalong.py"
         script = folder / installer
@@ -197,7 +201,7 @@ class Bridge:
                 != receipt["files"][installer]
             ):
                 return
-            subprocess.Popen(
+            self.worker = subprocess.Popen(
                 [
                     sys.executable,
                     "-I",
@@ -215,6 +219,7 @@ class Bridge:
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
+            self.hint, self.checked = hint, current
         except (
             OSError,
             ValueError,

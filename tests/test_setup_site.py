@@ -17,9 +17,11 @@ from zipfile import ZipFile
 
 import build_agent_setup
 import pytest
+import test_plugin_update
 from build_agent_setup import build
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from test_plugin_update import RESOURCE, WEB
 from test_web_console import ROOT, Browser, query, web_domain
 
 from personal_open_platform.hub import (
@@ -30,7 +32,11 @@ from personal_open_platform.hub import (
     website,
 )
 from personal_open_platform.hub import openalong_connect as bridge
+from personal_open_platform.hub.release_info import PRODUCT_VERSION
 from personal_open_platform.hub.setup_site import BRIDGE, CLIENTS, all_assets, connector
+
+keys = test_plugin_update.keys
+sources = test_plugin_update.sources
 
 
 @pytest.fixture()
@@ -82,6 +88,8 @@ def test_unsigned_instructions_match_published_packages(site, tmp_path):
     english = web.get("/install.en.md").text
     chinese_page = web.get("/install?lang=zh", follow_redirects=True).text
     chinese = web.get("/install.md").text
+    assert "仅支持手动安装" in chinese and "Manual installation only" in english
+    assert "--policy auto" not in chinese + english
     for asset in ("setup.css", "setup.js"):
         assert web.get("/" + asset).status_code == 200
     assert web.get("/downloads/accounts.py").status_code == 404
@@ -456,6 +464,9 @@ def test_one_source_for_six_client_fields_and_offline_guide(site, tmp_path):
                 assert f"rules --host {host}" in card
             else:
                 assert "openalong.py" not in card
+                expected = f"OpenAlong · v{PRODUCT_VERSION}\n{daily_rules.DAILY_TEXT}"
+                assert expected in fields
+                assert expected.rstrip() in guide and expected.rstrip() in readme
             if host not in agent_setup.NATIVE:
                 assert fields[0] == site.resource
                 assert "doctor --host" not in card
@@ -492,33 +503,79 @@ def test_one_source_for_six_client_fields_and_offline_guide(site, tmp_path):
                 assert "backfill → occurred_at" in tools
 
 
-def test_older_distribution_skips_rule_commands_and_rejects_offline_build(
-    tmp_path, monkeypatch
-):
-    resource = "https://mcp.example.invalid/mcp/"
-    previous = {"origin": ROOT, "resource": resource, "package": "0.3.0"}
-    old = {"openalong.py": b"# old installer", BRIDGE: b"old bridge"}
-
-    def old_distribution(_):
-        return previous, {"root.pem": b"test"}, old
-
-    monkeypatch.setenv("OPENALONG_RELEASE_DIR", str(tmp_path))
-    monkeypatch.setattr(setup_site, "distribution", old_distribution)
-    monkeypatch.setattr(build_agent_setup, "distribution", old_distribution)
+def installation_client():
     app = FastAPI()
 
     @app.middleware("http")
     async def language(request, call_next):
-        request.state.zh = True
+        request.state.zh = request.query_params.get("lang") != "en"
         return await call_next(request)
 
-    setup_site.mount_install(app, website.env, ROOT, resource)
-    web = TestClient(app, base_url=ROOT)
-    for path in ("/install", "/install.md", "/install.en.md"):
+    setup_site.mount_install(app, website.env, WEB, RESOURCE)
+    return TestClient(app, base_url=WEB)
+
+
+def test_signed_guides_and_offline_bundle_show_one_release(
+    sources, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("OPENALONG_RELEASE_DIR", str(tmp_path / "first"))
+    web = installation_client()
+    label = f"OpenAlong {PRODUCT_VERSION}"
+    for lang, path, title in (
+        ("zh", "/install.md", "# 安装或更新"),
+        ("en", "/install.en.md", "# Set up"),
+    ):
+        page = web.get(f"/install?lang={lang}").text
+        assert f"<small>{label}</small>" in page
+        guide = web.get(path).text
+        assert guide.splitlines()[0] == f"{title} {label}"
+        assert sources[2] in guide and sources[2] in page
+        assert "settings --host HOST --policy auto" in guide
+        assert "0.1.0" in guide and "doctor" in guide
+        assert ("桥接占用" if lang == "zh" else "busy bridge") in guide
+    bundle = build(tmp_path, WEB, RESOURCE)
+    assert bundle.name == f"OpenAlong-{PRODUCT_VERSION}.zip"
+    with ZipFile(bundle) as archive:
+        readme = archive.read("README.md").decode()
+        assert readme.splitlines()[2] == label
+        assert "复用 24 小时" not in readme
+        assert "0.3.5" not in readme and "0.3.6" not in readme
+
+
+@pytest.mark.parametrize(
+    "product, package",
+    [
+        ("0.3.9", "0.3.6"),
+        ("0.3.9", PRODUCT_VERSION),
+        (PRODUCT_VERSION, "0.3.6"),
+    ],
+)
+def test_mismatched_release_blocks_instructions_downloads_and_offline_build(
+    product, package, tmp_path, monkeypatch
+):
+    previous = {
+        "origin": WEB,
+        "resource": RESOURCE,
+        "product": product,
+        "package": package,
+    }
+    old = {"openalong.py": b"# old installer", BRIDGE: b"old bridge"}
+
+    def old_distribution(_):
+        return previous, {"root.pem": b"test", "release.json": b"test"}, old
+
+    monkeypatch.setenv("OPENALONG_RELEASE_DIR", str(tmp_path))
+    monkeypatch.setattr(setup_site, "distribution", old_distribution)
+    monkeypatch.setattr(build_agent_setup, "distribution", old_distribution)
+    web = installation_client()
+    for path in ("/install", "/install?lang=en", "/install.md", "/install.en.md"):
         text = web.get(path).text
-        assert "0.3.0" in text and daily_rules.DAILY_VERSION in text
-        assert resource in text
-        assert "openalong.py rules" not in text and "--plan-digest" not in text
+        assert product in text and package in text and PRODUCT_VERSION in text
+        assert RESOURCE in text
+        assert "openalong.py" not in text and "--policy auto" not in text
+        assert "data-copy" not in text and "/downloads/" not in text
         assert "不匹配" in text or "does not match" in text
+    for name in ("release.json", "openalong.py", f"{package}/openalong.py"):
+        assert web.get(f"/downloads/{name}").status_code == 404
     with pytest.raises(ValueError, match="installer_guide_version_mismatch"):
-        build(tmp_path, ROOT, resource)
+        build(tmp_path, WEB, RESOURCE)
