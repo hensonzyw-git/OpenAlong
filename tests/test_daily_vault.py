@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from contextlib import closing
 
@@ -80,6 +81,29 @@ def test_scope_and_tombstone(daily):
         denied(db, "UPDATE daily_tombstones SET reject_until=0")
         denied(db, "UPDATE daily_versions SET retired=0")
         assert not db.execute("SELECT * FROM daily_delete_scopes").fetchone()
+
+
+def test_restore_preserves_declared_and_legacy_anchors(daily):
+    x = daily
+    x.save()
+    x.save(delivery_role="reference")
+    with x.hub.db() as db:
+        data = vault_schema.read(db, vault_schema.inspect(db))
+    with closing(vault_schema.restore(data)) as restored:
+        old, new = [
+            json.loads(r[0])
+            for r in restored.execute(
+                "SELECT anchor FROM daily_deliveries ORDER BY rowid"
+            )
+        ]
+        assert "delivery_role" not in old and new["delivery_role"] == "reference"
+    idx = vault_schema.registry()[3]["daily_deliveries"].index("anchor") + 1
+    rows = data["daily_deliveries"]
+    for invalid in (None, "published", ["main"]):
+        bad = json.dumps({**new, "delivery_role": invalid})
+        rows[1] = (*rows[1][:idx], bad, *rows[1][idx + 1 :])
+        with pytest.raises(vault_schema.VaultError):
+            vault_schema.restore(data)
 
 
 def test_restore_validates_rows_not_only_triggers(daily):

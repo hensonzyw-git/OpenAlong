@@ -2,7 +2,7 @@
 
 import json
 
-from . import daily_archive
+from . import daily_archive, daily_retrieval
 from .daily_resolution import evidence
 from .store import digest, encode, now, require, uid
 
@@ -34,6 +34,10 @@ def frontier(rows):
     return digest(encode([[r["work_id"], r["version"], r["sha256"]] for r in rows]))
 
 
+def role(row):
+    return json.loads(row["anchor"]).get("delivery_role")
+
+
 def summary(row, source=None, state="summary_only"):
     result = {
         k: row[k]
@@ -54,6 +58,8 @@ def summary(row, source=None, state="summary_only"):
         conversation_id=row["conversation"],
         expires_at=row["expires"],
     )
+    if declared := role(row):
+        result["delivery_role"] = declared
     relation = "unverified"
     if source and row["source_binding"] == source:
         ref = json.loads(source)
@@ -102,48 +108,92 @@ def describe(a, rows):
     return result
 
 
+def _message_location(a, row):
+    if "context" in a.rights and row["kind"] != "answer":
+        return {"delivery_message_seq": json.loads(row["anchor"])["seq"]}
+    return {}
+
+
 def search(db, a, args, source):
     filters = {
         k: v for k, v in args.items() if k not in ("cursor", "archive_match_proof")
     }
-    key = digest(encode([filters, source]))
+    # Bind both the filter and the ranked frontier. A new delivery must not
+    # silently move an unread item behind the cursor.
+    key = digest(encode(["retrieval-v1", filters, source]))
     start = 0
     if args.get("cursor"):
-        bound, start = a.open("search", args["cursor"])
-        require(bound == key)
-    q = args.get("query", "").casefold().split()
+        page = a.open("search", args["cursor"])
+        require(len(page) == 3 and page[0] == key, "search_changed", 409)
+        start = page[2]
+    query = daily_retrieval.parse(args.get("query", ""))
     candidates = {}
+    cutoff = now()
     for row in db.execute(
-        LIVE + " ORDER BY s.stored_at DESC,v.rowid DESC", (a.project, now())
+        LIVE + " ORDER BY s.stored_at DESC,v.rowid DESC", (a.project, cutoff)
     ):
-        if args.get("work_id", row["work_id"]) != row["work_id"]:
+        work = row["work_id"]
+        if args.get("work_id", work) != work:
             continue
         if (
             not args.get("from_time", 0)
             <= row["stored_at"]
-            <= args.get("to_time", now())
+            <= args.get("to_time", cutoff)
         ):
             continue
-        text = (row["title"] + " " + row["body"]).casefold()
-        if all(t in text for t in q) or (source and row["source_binding"] == source):
-            candidates.setdefault(row["work_id"], row)
+        match = daily_retrieval.rank(query, row, role(row))
+        if source and row["source_binding"] == source:
+            match = (300, "archive")
+        if match is None:
+            continue
+        # Retain evidence for each matching version, including renamed ancestors.
+        candidates.setdefault(work, {})[row["version"]] = (match, row)
+    groups = []
+    for work, hits in candidates.items():
+        rows = tips(db, a, work)
+        best, hit = max(hits.values(), key=lambda h: h[0][0])
+        if query.literal and rows:
+            # Do not promote a work solely because a historical title scored
+            # higher than a current match. Keep all tips of a branch together.
+            current = [hits[r["version"]][0][0] for r in rows if r["version"] in hits]
+            score = max(current) if current else -100
+        else:
+            score = best[0]
+        groups.append((score, rows, hit, hits))
+    groups.sort(key=lambda group: group[0], reverse=True)
     items = []
     representatives = []
-    for work, hit in candidates.items():
-        rows = tips(db, a, work)
-        representatives.append((rows or [hit])[0])
+    for _, rows, hit, hits in groups:
+        visible = rows or [hit]
+        representatives.append(visible[0])
         extra = describe(a, rows)
-        for r in rows or [hit]:
-            items.append(dict(summary(r, source), **extra))
-    items.sort(key=lambda r: "continues_source" not in r)
+        for r in visible:
+            item = dict(summary(r, source), **extra, **_message_location(a, r))
+            if query.literal:
+                matched = hits.get(r["version"])
+                item["matched_in"] = matched[0][1] if matched else "related_version"
+            items.append(item)
+    order = digest(encode([i["version_id"] for i in items]))
+    if args.get("cursor"):
+        require(page[1] == order, "search_changed", 409)
     result = {
         "matches": items[start : start + 20],
         "coverage_state": "authorized_daily_only",
         "next_cursor": None,
     }
+    if query.literal and items:
+        result["retrieval_hint"] = (
+            "核对主稿和配套资料。related_version 仅关联版本命中，body 可能只是提及。"
+            "同名或分叉先比较用途和正文，不能靠入库时间选定稿。"
+            + (
+                "同名文件可用 daily_project_context 按 delivery_message_seq 核对上次交付说明。"
+                if "context" in a.rights
+                else ""
+            )
+        )
     if start + 20 < len(items):
-        result["next_cursor"] = a.proof("search", [key, start + 20])
-    if len(representatives) > 1 and "read" in a.rights:
+        result["next_cursor"] = a.proof("search", [key, order, start + 20])
+    if len(representatives) > 1 and "read" in a.rights and not start:
         result["difference"] = difference(*representatives[:2])
     if "read" not in a.rights:
         for r in result["matches"]:
@@ -162,6 +212,7 @@ def read(db, a, args, source):
     end = start + len(body.encode())
     last = end == r["byte_length"]
     result = summary(r, source, "complete" if last else "partial")
+    result.update(_message_location(a, r))
     result.update(describe(a, tips(db, a, r["work_id"])))
     if r["version"] not in result["tip_ids"]:
         result["branch_state"] = "historical"
@@ -173,6 +224,11 @@ def read(db, a, args, source):
         next_cursor=None,
     )
     if last:
+        origin = getattr(a.hub, "daily_console_origin", None)
+        if origin:
+            result["delivery_url"] = (
+                f"{origin}/console/daily-project?view=delivery&version={r['version']}"
+            )
         result["base_proof"] = a.proof("base", base, until=r["expires"])
     else:
         result["next_cursor"] = a.proof("chunk", [base, end], until=r["expires"])
@@ -214,12 +270,14 @@ def ancestors(db, project, work, parent):
 def insert(db, a, endpoints, d, messages, snap, anchor, stored):
     work, vid = uid(), uid()
     parent = duplicate = source = None
+    declared = d.get("delivery_role")
     superseded = []
     if d["intent"] == "continue_archive":
         source = daily_archive.binding(db, a, endpoints, d["source_proof"], copy=True)
     elif d["intent"] != "new":
         p = baseline(db, a, d["base_proof"])
         work, parent, source = p["work_id"], p["version"], p["source_binding"]
+        declared = role(p)
         current = tips(db, a, work)
         ids = {r["version"] for r in current}
         if d["intent"] == "restore_content":
@@ -259,6 +317,8 @@ def insert(db, a, endpoints, d, messages, snap, anchor, stored):
                 )
             else:
                 require(len(ids) <= 1 or duplicate, "branch_changed", 409)
+    if declared:
+        anchor = {**anchor, "delivery_role": declared}
     db.execute(
         "INSERT INTO daily_versions VALUES(?,?,?,?,?,?,0)",
         (vid, a.project, work, parent, duplicate, stored),

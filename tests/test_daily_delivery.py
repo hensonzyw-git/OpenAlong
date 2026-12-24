@@ -39,6 +39,7 @@ def test_single_draft_edit_and_independent_handoff(daily, kind):
     assert x.call("receipt", x.b, ticket=ticket).get("error")
     assert x.call("deliver", x.b, **data).get("error")
     previous = saved["versions"][0]
+    assert "delivery_role" not in previous
     original = previous["body"]
     assert original == data["body"]
     assert (
@@ -81,6 +82,7 @@ def test_single_draft_edit_and_independent_handoff(daily, kind):
         assert (out["conversation_id"] == saved["conversation_id"]) is same_session
         assert x.call("deliver", client, **req)["replayed"]
         version = out["versions"][0]
+        assert "delivery_role" not in version
         assert (
             version["parent_version_id"] == previous["version_id"]
             and version["body"] == body
@@ -267,6 +269,69 @@ def test_short_ticket_limits_and_no_inferred_prior_session(daily, monkeypatch):
     assert x.call("deliver", **_single(two))["error"] == "submission_expired"
     assert x.call("receipt", ticket=one)["verification"] == "verified"
     assert len(x.call("search")["matches"]) == 1
+
+
+def test_multi_delivery_roles_are_optional_and_bound_to_the_request(daily):
+    x = daily
+    req = x.request(delivery_role="main")
+    roles = ["main", "main", "original", "annotation", "checklist", "reference", None]
+    for i, purpose in enumerate(roles[1:], 1):
+        file = json.loads(daily_tools.FILE_ITEM)
+        file.update(slot=f"f{i}", filename=f"春游{i}.md", linked_message=3)
+        if purpose:
+            file["delivery_role"] = purpose
+        req["deliveries"].append(file)
+    event = {k: v for k, v in req.items() if k.startswith("submission_")}
+    first = req["deliveries"][0]
+    for invalid in (None, "published", 1, ["main"]):
+        first["delivery_role"] = invalid
+        assert x.call("submit", **req)["error"] == "invalid_arguments"
+    assert x.call("receipt", **event)["status"] == "not_confirmed"
+    first["delivery_role"] = "main"
+    saved = x.call("submit", **req)
+    assert saved["status"] == "committed"
+    assert x.call("submit", **req)["replayed"]
+    first["delivery_role"] = "reference"
+    assert x.call("submit", **req)["error"] == "idempotency_conflict"
+    receipt = x.call("receipt", **event)["versions"]
+    assert [v.get("delivery_role") for v in receipt] == roles
+    assert "delivery_role" not in receipt[-1]
+    reader = x.connect(rights=["search", "read"])
+    matches = x.call("search", reader)["matches"]
+    assert {r["version_id"]: r.get("delivery_role") for r in matches} == {
+        r["version_id"]: r.get("delivery_role") for r in receipt
+    }
+    for v in matches:
+        row = x.call("read", reader, version_id=v["version_id"])
+        assert row.get("delivery_role") == v.get("delivery_role")
+        assert "anchor" not in row and "anchor" not in v
+
+
+def test_edit_restore_and_duplicate_inherit_role_without_redeclaration(daily):
+    x = daily
+    root = x.save(body="第一版", delivery_role="original")
+    edit = x.call("read", x.b, version_id=root, for_edit=True)
+    req = _single(edit["ticket"], "修订版", intent="continue")
+    assert x.call("deliver", x.b, **req, delivery_role="main").get("error")
+    child = x.call("deliver", x.b, **req)["versions"][0]
+    assert child["delivery_role"] == "original"
+    proof = x.call("read", version_id=child["version_id"])["base_proof"]
+    duplicate = x.request(body="第一版", intent="continue", base_proof=proof)
+    restore = x.request(
+        body="第一版",
+        intent="restore_content",
+        user="恢复第一版",
+        base_proof=proof,
+        choice_message=2,
+        restore_source_proof=x.call("read", version_id=root)["base_proof"],
+    )
+    for request in (duplicate, restore):
+        request["deliveries"][0]["delivery_role"] = "main"
+        assert x.call("submit", **request)["error"] == "invalid_arguments"
+        del request["deliveries"][0]["delivery_role"]
+        item = x.call("submit", **request)["versions"][0]
+        assert item["delivery_role"] == "original"
+        assert item["duplicate_of"] == (root if request is duplicate else None)
 
 
 def test_submit_description_examples(daily):

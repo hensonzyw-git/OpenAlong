@@ -6,6 +6,7 @@ import jsonschema
 
 from . import daily_archive, daily_delivery, daily_versions
 from .daily_project import OAUTH, access
+from .daily_schema import DELIVERY_ROLES
 from .services import obj
 from .store import Fault, encode, now, require, uid
 
@@ -71,6 +72,7 @@ DELIVERY = obj(
         "filename": {**TEXT, "maxLength": 256},
         "linked_message": INDEX,
         "intent": {"enum": ["new", "continue", "continue_archive", "restore_content"]},
+        "delivery_role": {"type": "string", "enum": list(DELIVERY_ROLES)},
         "base_proof": TOKEN,
         "source_proof": TOKEN,
         "restore_source_proof": TOKEN,
@@ -86,6 +88,10 @@ DELIVERY["allOf"] = [
         "intent", ["restore_content"], ["restore_source_proof", "choice_message"]
     ),
     conditional("intent", ["continue_archive"], ["source_proof"]),
+    {
+        "if": {"properties": {"intent": {"enum": ["new", "continue_archive"]}}},
+        "else": {"properties": {"delivery_role": False}},
+    },
     {
         "if": {"properties": {"intent": {"const": "continue"}}},
         "else": {"properties": {"resolution": False}},
@@ -182,6 +188,7 @@ DAILY_PROJECT_TOOLS = {
             '文件用 markdown 或 text，传 filename（仅文件名）并保留 body 末尾换行。文件说明用 parts=[{"text":"交付说明原文"}]，'
             "linked_message 填它在本批 messages 从 0 开始的下标，若为末条则为消息数减一。文件项不填 delivery，说明只放在 messages。"
             '仅回答内成稿用 kind=answer，body 含标题，助手消息的 parts 用 {"delivery":"对应slot"} 引用一次。'
+            "新作品 new 或 continue_archive 可按本次实际交付标明 delivery_role，主稿 main、原稿 original、标注 annotation、审阅清单 checklist、资料 reference。多篇可各有主稿，用途不明省略该字段。"
             "初稿用 new，续改用 continue 并附本连接读完原稿取得的 base_proof。"
             f"仅有请求和交付说明两条消息时，文件在 deliveries 中的一项示例 {FILE_ITEM}。"
             f"回答续改的 conversation.messages 示例 {ANSWER_MESSAGES}。"
@@ -197,7 +204,13 @@ DAILY_PROJECT_TOOLS = {
         True,
     ),
     "daily_project_search": (
-        "接续时同时检索日常项目和已授权归档，优先使用已核验的后续稿。仅说明实际核验的时间和范围，快照时间不代表成稿时间，旧归档或摘要不能证明是最新稿。同名或分叉展示差异让用户选择。",
+        (
+            "找我写过的内容、最新稿、以前的素材或接着改时主动检索，无需用户指定项目或文件。"
+            "可传自然问句。仅搜当前连接获准的交付，另查相关已授权归档。仅有旧档、配套材料或空结果时用短主题词再查。"
+            "按作品和交付用途区分主稿与资料。优先使用已核验的后续稿，快照时间不代表成稿时间。"
+            "只找稿用 daily_project_read 普通读取，核实全文并给可打开的入口。"
+            "同名比较差异，证据不足列候选，分叉或续改歧义须先让用户选择。"
+        ),
         obj(
             {
                 **PAGE,
@@ -212,7 +225,7 @@ DAILY_PROJECT_TOOLS = {
     "daily_project_read": (
         (
             "从检索或回执结果原样取 32 位 version_id 读取固定版本。若有 next_cursor，保持版本不变并传给 cursor，按顺序拼接 body。"
-            "续改单稿每页设 for_edit=true，唯一当前版末页返回本次 daily_project_deliver 的 ticket。普通读取末页返回旧版 base_proof。不得从摘要、个人记忆或聊天补写。"
+            "续改单稿每页设 for_edit=true，唯一当前版末页返回本次 daily_project_deliver 的 ticket。普通读取末页返回旧版 base_proof。不得从摘要、个人记忆或聊天补写。只读找稿可使用末页 delivery_url 供本人打开，不用申请写票。"
         ),
         obj(
             {**PAGE, "version_id": ID, "for_edit": {"type": "boolean"}}, ["version_id"]

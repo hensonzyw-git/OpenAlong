@@ -1,5 +1,6 @@
 """Daily rules use isolated homes; tests never display a prompt or use live accounts."""
 
+import json
 import stat
 import subprocess
 from pathlib import Path
@@ -88,10 +89,39 @@ def test_daily_delivery_needs_new_generation_consent(host, monkeypatch):
     assert auto(host)["status"] == "review_required"
 
 
-@pytest.mark.parametrize("host", agent_setup.NATIVE)
+@pytest.mark.parametrize("host", FILES)
+def test_existing_delivery_rules_require_review_for_lookup(host, monkeypatch):
+    with monkeypatch.context() as prior:
+        prior.setattr(daily, "DAILY_VERSION", "0.3.4")
+        prior.setattr(daily, "DAILY_GENERATION", 3)
+        prior.setattr(
+            daily, "DAILY_TEXT", daily.DAILY_TEXT.replace(daily.LOOKUP_RULES, "")
+        )
+        change(host)
+    previous = target(host).read_bytes()
+    assert auto(host)["status"] == "review_required"
+    assert target(host).read_bytes() == previous
+    assert change(host)["status"] == "applied"
+    rules = target(host).read_text()
+    assert rules.count(daily.LOOKUP_RULES) == 1
+    assert rules.index(daily.LOOKUP_RULES) < rules.index(daily.DELIVERY_RULES)
+    assert "daily_project_search" in daily.LOOKUP_RULES
+    assert "for_edit=false" in daily.LOOKUP_RULES
+    assert "delivery_role" in daily.DELIVERY_RULES
+    assert change(host, "rollback")["status"] == "rolled_back"
+    assert target(host).read_bytes() == previous
+
+
+@pytest.mark.parametrize("host", agent_setup.EXPORT)
 def test_plugin_alone_does_not_enable_delivery(host):
     files = agent_setup.plugin_files(host, resource=BINDING["resource"])
     skill = files["skills/openalong/SKILL.md"].decode()
+    manifest = next(
+        data for name, data in files.items() if name.endswith("/plugin.json")
+    )
+    assert "文稿" in json.loads(manifest)["description"]
+    assert "最新稿" in skill.split("---")[1]
+    assert "daily_project_search" in skill and "daily_project_read" in skill
     assert "安装或更新本技能不启用" in skill
     assert daily.DELIVERY_RULES.splitlines()[0].removeprefix("### ") in skill
     assert "project_append 绝不提交聊天全文" in skill

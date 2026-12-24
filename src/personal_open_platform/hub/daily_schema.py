@@ -11,6 +11,7 @@ from .vault_schema import check
 DAY = 86400
 RETENTION = 30 * DAY
 WINDOW = 7 * DAY
+DELIVERY_ROLES = ("main", "original", "annotation", "checklist", "reference")
 STATIC = ("daily_projects", "daily_access", "daily_model_grants")
 PAYLOAD = encode(
     {"kind": "daily_delivery", "text": "日常交付记录", "schema_version": 1}
@@ -534,6 +535,9 @@ def verify_conversation(db, conversation):
                 and len(d["title"]) <= 256
             )
             a = json.loads(d["anchor"])
+            if "delivery_role" in a:
+                role = a["delivery_role"]
+                check(isinstance(role, str) and role in DELIVERY_ROLES)
             m = batch.get(a["message_id"])
             check(m and m["protected"] and m["role"] == "assistant")
             anchored.add(m["id"])

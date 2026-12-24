@@ -233,7 +233,7 @@ def list_projects(db, host, enabled, writable):
     return {"projects": items, "proactive": proactive(db, host)}
 
 
-def project_call(hub, host, tool, data):
+def project_call(hub, host, tool, data, *, entry=None):
     write = tool == "project.append"
     with hub.db(write) as db:
         active(db, host)
@@ -249,7 +249,11 @@ def project_call(hub, host, tool, data):
             host.scopes is None or "project.append" in host.scopes
         )
         if tool == "project.list":
-            return list_projects(db, host, enabled, writable)
+            from .daily_project import lookup_capability
+
+            return list_projects(db, host, enabled, writable) | lookup_capability(
+                db, hub, host, entry
+            )
         pid = data["project_id"]
         require_regular_project(db, pid)
         allowed = permissions(db, host, "project", pid)

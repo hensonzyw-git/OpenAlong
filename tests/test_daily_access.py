@@ -2,6 +2,56 @@ from daily_fixture import daily_domain  # noqa: F401
 from test_web_console import listed
 
 
+def test_lookup_discovery_rechecks_grants_on_cached_tools(daily):
+    from test_continuous import mcp, rpc
+    from test_daily_archive import setup
+
+    from personal_open_platform.hub import projects, services
+
+    x = daily
+    setup(x)
+    x.save(body="仅在交付中出现的内容")
+    names = ("project_list", "search_services", "execute_read_tool")
+
+    def discover(token, *, search, read=False):
+        tools = mcp(x.d.http, x.d.path, token).json()["result"]["tools"]
+        descriptions = {t["name"]: t["description"] for t in tools}
+        assert ("daily_project_search" in descriptions) == search
+        for name in names:
+            assert ("daily_project_search" in descriptions[name]) == search
+            assert ("daily_project_read" in descriptions[name]) == read
+        catalog = rpc(x.d.http, token, "project_list", {})
+        assert catalog["projects"] == []
+        available = rpc(x.d.http, token, "search_services", {})
+        assert available["status"] == "available"
+        empty = rpc(x.d.http, token, "search_services", {"query": "无此服务"})
+        assert empty["status"] == "no_match" and empty["hint"]
+        for response in (catalog, available, empty):
+            assert ("daily_search_hint" in response) == search
+            if search:
+                hint = response["daily_search_hint"]
+                assert "daily_project_search" in hint and "旧归档" in hint
+                assert ("daily_project_read" in hint) == read
+                assert all(hint in descriptions[name] for name in names)
+            assert "仅在交付中出现的内容" not in str(response)
+
+    reader = x.connect(rights=["search", "read"])
+    discover(reader, search=True, read=True)
+    discover(x.connect(rights=["search"]), search=True)
+    discover(x.connect(rights=["read"]), search=False)
+    discover(x.connect(rights=[]), search=False)
+    discover(x.browser.key()[1], search=False)
+    host = x.d.sessions.authenticate(reader)
+    # A separate transport using the same host has no discovery hint.
+    assert "daily_search_hint" not in services.search(x.hub, host, x.d.endpoints)
+    assert "daily_search_hint" not in projects.project_call(
+        x.hub, host, "project.list", {}
+    )
+    x.post("revoke", host=host.id)
+    discover(reader, search=False)
+    discover(x.a, search=True, read=True)
+
+
 def test_daily_roundtrip(daily):
     x = daily
     assert "daily_project_submit" in listed(x.d, x.a)

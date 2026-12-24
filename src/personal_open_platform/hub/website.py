@@ -548,6 +548,8 @@ def create_site(
     )
     identity.callback = origin + "/oauth/login"
     hub.remote = remote_mcp.Remote(hub, wire) if wire else remote_mcp.Remote(hub)
+    # Delivery links use the validated console origin, never a request header.
+    hub.daily_console_origin = origin
     site = Site(hub, endpoints or {}, origin, identity)
     site.memory_console = memory_console
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)

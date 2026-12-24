@@ -15,7 +15,7 @@ from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.concurrency import run_in_threadpool
 
 from . import daily_tools, memory, projects, review_access, review_mcp, services
-from .daily_project import OAUTH
+from .daily_project import OAUTH, lookup_hint
 from .mcp import AuthorizationError, bearer_challenge, protected_resource_metadata
 from .release_info import PRODUCT_VERSION, RELEASE_HEADER, release_info
 from .services import obj
@@ -283,9 +283,9 @@ async def dispatch(
             "missing_original",
             400,
         )
-        return projects.project_call(hub, host, name, data)
+        return projects.project_call(hub, host, name, data, entry=entry)
     if name == "search_services":
-        return services.search(hub, host, endpoints, **data)
+        return services.search(hub, host, endpoints, entry=entry, **data)
     if name == "service_task":
         return await services.check_task(hub, host, data["task"], endpoints, client)
     if host.audience != "hub":
@@ -528,6 +528,12 @@ def mcp_manager(hub, endpoints, client, memory_only, portal_for, server_name):
                 available["execute_read_tool"] = archive_info(
                     available["execute_read_tool"]
                 )
+            if "daily_project_search" in special:
+                hint = lookup_hint(can_read="daily_project_read" in special)
+                for name in ("project.list", "search_services", "execute_read_tool"):
+                    if name in available:
+                        desc, schema, read = available[name]
+                        available[name] = (desc + " " + hint, schema, read)
             return {
                 **special,
                 **{

@@ -252,3 +252,26 @@ def access(db, hub, host, entry):
         },
         p["submit_epoch"],
     )
+
+
+def lookup_hint(*, can_read):
+    text = (
+        "找以前的文稿或素材时，遵守本人限定的来源。日常交付独立于普通项目和知识库，"
+        "即使已找到旧归档，也用 daily_project_search 查主稿和配套材料。"
+    )
+    if can_read:
+        text += "用 daily_project_read 读完候选正文再推荐，只找稿不提交。"
+    return text
+
+
+def lookup_capability(db, hub, host, entry):
+    """For cached tool lists, recheck in the caller's existing read transaction."""
+    if entry != OAUTH:
+        return {}
+    try:
+        rights = access(db, hub, host, entry).rights
+    except Fault:
+        return {}
+    if "search" not in rights:
+        return {}
+    return {"daily_search_hint": lookup_hint(can_read="read" in rights)}

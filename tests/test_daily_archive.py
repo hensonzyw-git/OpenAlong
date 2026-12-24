@@ -174,7 +174,10 @@ def test_archive_proof_through_real_tool_and_restore_content(daily, monkeypatch)
 
     first = archive(x.a)
     v1 = x.save(
-        body="稿件一", intent="continue_archive", source_proof=first["source_proof"]
+        body="稿件一",
+        intent="continue_archive",
+        source_proof=first["source_proof"],
+        delivery_role="main",
     )
     old = x.call("read", version_id=v1)["base_proof"]
     v2 = x.save(body="新稿", intent="continue", base_proof=old)
@@ -191,6 +194,7 @@ def test_archive_proof_through_real_tool_and_restore_content(daily, monkeypatch)
         "read", x.b, version_id=v3, archive_match_proof=b["archive_match_proof"]
     )
     assert matched["continues_source"]["verified"] and matched["body"] == "稿件一"
+    assert matched["delivery_role"] == "main"
     with x.hub.db() as db:
         bindings = [
             r[0] for r in db.execute("SELECT source_binding FROM daily_deliveries")

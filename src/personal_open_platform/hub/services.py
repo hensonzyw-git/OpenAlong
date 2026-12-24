@@ -451,8 +451,9 @@ def action_scope(action):
     }.get(action, action)
 
 
-def search(hub, host, endpoints, query="", selection=None):
+def search(hub, host, endpoints, query="", selection=None, *, entry=None):
     with hub.db() as db:
+        from .daily_project import lookup_capability
         from .review_access import write_rights
 
         can_request, _ = write_rights(db, host)
@@ -490,8 +491,10 @@ def search(hub, host, endpoints, query="", selection=None):
                     ),
                 }
             )
+        capability = lookup_capability(db, hub, host, entry)
         if len({r["selection"] for r in found}) > 1:
             return {
+                **capability,
                 "status": "choose_account",
                 "options": list(
                     {
@@ -505,11 +508,12 @@ def search(hub, host, endpoints, query="", selection=None):
             }
         if not found:
             return {
+                **capability,
                 "status": "no_match",
                 "operations": [],
                 "hint": "当前端没有匹配的可用操作。请在控制台核对服务账号与客户端授权。",
             }
-        return {"status": "available", "operations": found}
+        return {**capability, "status": "available", "operations": found}
 
 
 def resolve(db, host, endpoints, identifier, params, write=False):

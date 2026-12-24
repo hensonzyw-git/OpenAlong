@@ -11,12 +11,15 @@ from . import agent_setup, daily_rules, plugin_update
 
 RELEASE_HEADER = "OpenAlong-Release"
 NOTES = (
+    "在已授权的连接上，可以按主题找回日常文稿，查看主稿和配套材料。"
+    "搜索覆盖标题、文件名和正文。只找稿无需授权提交或查看过程，也无需开启主动记录。"
+    "多稿交付可以标注文件用途。证据不足时，助手应列出候选供你核对。"
     "官方实例仅允许实例所有者开启日常项目，其他成员和邀请不变。"
     "成稿后，助手可提交本次完整可见对话和可编辑正文，其他已授权连接可接着修改。"
     "助手可能漏交，请以回读结果为准。账号和连接默认关闭，需本人分别授权。未启用付费整理。"
     "旧实例启用日常项目前需暂停写入并升级存储，升级后不能直接切回旧程序。"
     f"插件 {agent_setup.VERSION} 和日用规则 {daily_rules.DAILY_VERSION} 分开更新。"
-    "第三代规则须本人确认，单独升级插件不会启用。"
+    "第四代规则增加了只读找稿，升级须本人确认，单独升级插件不会启用。"
     "首次添加或接管日用规则需本人确认，仅升级插件保留个人指令。"
     "记忆与项目沿用账号授权，需本人完成的登录、导入和 Hook 审阅按端提示。"
     "0.1.0 插件需从原实例手动升级一次，已启用的兼容自动更新保留原选择。"
@@ -55,6 +58,13 @@ def release_date(issued):
 
 # Public summaries only. A publisher's full notes belong in the Console.
 PUBLIC_SUMMARIES = {
+    "0.3.9": (
+        "在已授权的连接上，可以按主题找回日常文稿和配套材料。跨端找稿无需开启自动提交。",
+        (
+            "Search for drafts and supporting material by topic on authorized connections. "
+            "You can retrieve drafts across devices without enabling automatic submission."
+        ),
+    ),
     "0.3.8": (
         "官方实例仅允许实例所有者开启日常项目。普通项目和邀请不受影响。",
         (
