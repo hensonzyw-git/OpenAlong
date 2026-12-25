@@ -21,7 +21,7 @@ import sys
 import tempfile
 import time
 import zipfile
-from contextlib import ExitStack, closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -39,6 +39,10 @@ EXPORT = (*NATIVE, "qwenwork", "workbuddy")
 CONNECTOR = "openalong_connect.pyz"
 MARKET = "openalong-local"
 PLUGIN = "openalong@" + MARKET
+HOOK_PLUGIN = "openalong-hooks@" + MARKET
+HOOK_REVISION = "1.0.0"
+HOOK_CODE = ""
+MANUAL_EXPORT = False
 URL = ""
 SHA = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 MCP_TOOL = (
@@ -615,6 +619,335 @@ def hook(host, data):
         return context(name, reason)
 
 
+def build_hook_program(web=None, resource=None, root=None):
+    """Assemble the reviewed Codex entry point at build time, without product data."""
+    if not __package__:
+        return HOOK_CODE
+    # Keep a single source of truth for git, receipt, and signed update semantics.
+    # Copy complete definitions, never import the mutable product at hook runtime.
+    names = {
+        "digest",
+        "compact",
+        "config_dir",
+        "read_config",
+        "git",
+        "remote_identity",
+        "local_identity",
+        "repository",
+        "event",
+        "hook_fields",
+        "commits",
+        "unpack",
+        "context",
+        "valid_project_result",
+        "private_folder",
+        "checkpoint",
+        "hook",
+        "hashes",
+        "update_home",
+        "instance_home",
+        "source_values",
+        "policy_auto",
+        "compatible_update",
+        "check_updates",
+        "bridge_idle",
+        "codex_hook_files",
+        "hook_digest",
+        "codex_hook_state",
+        "codex_registration",
+        "codex_hook_main",
+        "codex_event",
+        "codex_background",
+        "verify_hook_candidate",
+        "codex_current",
+        "codex_notice",
+    }
+    src = Path(__file__).read_text("utf-8")
+    lines = src.splitlines(keepends=True)
+    chunks = [
+        Path(updates.__file__).read_text("utf-8"),
+        "import argparse, ast, shlex, shutil, sqlite3, sys\nfrom contextlib import ExitStack, closing, suppress\nupdates = sys.modules[__name__]\n",
+    ]
+    constants = {
+        "MANUAL_EXPORT": False,
+        "WEB": WEB if web is None else web,
+        "URL": URL if resource is None else resource,
+        "ROOT_PEM": ROOT_PEM if root is None else root,
+        "MARKET": MARKET,
+        "PLUGIN": PLUGIN,
+        "HOOK_PLUGIN": HOOK_PLUGIN,
+        "HOOK_REVISION": HOOK_REVISION,
+        "MCP_TOOL": MCP_TOOL,
+        "CHECK_SCOPE": CHECK_SCOPE,
+    }
+    chunks.extend(f"{k} = {v!r}\n" for k, v in constants.items())
+    chunks.append(f"SHA = re.compile({SHA.pattern!r})\n")
+    for node in ast.parse(src).body:
+        if isinstance(node, ast.FunctionDef) and node.name in names:
+            names.remove(node.name)
+            first = min(x.lineno for x in [node, *node.decorator_list])
+            chunks.extend(lines[first - 1 : node.end_lineno])
+            chunks.append("\n")
+    if names:
+        raise ValueError("incomplete_hook_runtime")
+    chunks.append(
+        "if __name__ == '__main__':\n    raise SystemExit(codex_hook_main())\n"
+    )
+    return "".join(chunks)
+
+
+def codex_hook_files(code, python, *, revision=None):
+    revision = revision or HOOK_REVISION
+    updates.version_tuple(revision)
+    command = f'{shlex.quote(python)} -I "${{CLAUDE_PLUGIN_ROOT}}/hook.py"'
+    hooks = {
+        name: [{"hooks": [{"type": "command", "command": command, "timeout": 12}]}]
+        for name in ("SessionStart", "PostToolUse", "Stop")
+    }
+    hooks["PostToolUse"][0]["matcher"] = "^" + MCP_TOOL + "$"
+    manifest = {
+        "name": "openalong-hooks",
+        "version": revision,
+        "author": {"name": "OpenAlong"},
+        "description": "OpenAlong · Codex 项目核对与更新检查（本地组件）",
+    }
+    return {
+        ".codex-plugin/plugin.json": compact(manifest).encode(),
+        "hooks/hooks.json": compact({"hooks": hooks}).encode(),
+        "hook.py": code.encode(),
+    }
+
+
+def hook_digest(files):
+    return digest(compact({p: updates.sha256_hex(b) for p, b in files.items()}))
+
+
+def codex_registration():
+    cfg = read_config(config_dir("codex") / "config.toml")
+    source = cfg.get("marketplaces", {}).get(MARKET, {}).get("source")
+    plugins = cfg.get("plugins", {})
+    return source, plugins
+
+
+def codex_hook_state():
+    _, plugins = codex_registration()
+    item = plugins.get(HOOK_PLUGIN)
+    if item is None:
+        return "missing"
+    return "enabled" if item.get("enabled") is True else "disabled"
+
+
+def verify_hook_candidate(receipt, script):
+    """Inspect verified candidate as data. Never execute it to discover its scope."""
+    values = source_values(script)
+    if not values.get("HOOK_CODE") or not values.get("HOOK_REVISION"):
+        return False
+    files = codex_hook_files(
+        values["HOOK_CODE"], sys.executable, revision=values["HOOK_REVISION"]
+    )
+    return values["HOOK_REVISION"] == receipt.get("hook_revision") and hook_digest(
+        files
+    ) == receipt.get("hook_digest")
+
+
+def codex_current():
+    """Require a matching local installation. A manually imported ZIP has no receipt."""
+    root = Path.home() / ".openalong/setup/codex"
+    receipt = read_config(root / "receipt.json")
+    if MANUAL_EXPORT:
+        return None
+    if not receipt:
+        raise ValueError("missing_installation")
+    source, plugins = codex_registration()
+    if (
+        not source
+        or Path(source).resolve() != root.resolve()
+        or not all(
+            plugins.get(k, {}).get("enabled") is True for k in (PLUGIN, HOOK_PLUGIN)
+        )
+        or root.is_symlink()
+        or receipt.get("host") != "codex"
+        or receipt.get("origin") != WEB
+        or receipt.get("resource") != URL
+        or receipt.get("publisher") != ROOT_PEM
+        or (update_home("codex") / "transaction.json").exists()
+        or receipt.get("hook_revision") != HOOK_REVISION
+        or receipt.get("hook_digest")
+        != hook_digest(
+            codex_hook_files(Path(__file__).read_text("utf-8"), sys.executable)
+        )
+        or hashes(root) != receipt.get("files")
+    ):
+        raise ValueError("inactive_hook_component")
+    return receipt
+
+
+def codex_notice():
+    folder = instance_home("codex")
+    with updates.update_lock(folder / "notice.lock"):
+        last = updates.read_update_file(folder / "last.json")
+        status = last.get("result")
+        messages = {
+            "review_required": "OpenAlong 更新涉及 Hook 或权限变化，请核对后手动升级并审阅。",
+            "required": "OpenAlong 需要手动更新，请核对原实例。",
+            "available": "OpenAlong 有可用更新，请核对更新策略或桥接占用。",
+            "unknown": "OpenAlong 更新核验未完成，请检查网络和原实例。",
+        }
+        key = {"state": status, "version": last.get("package")}
+        path = folder / "hook-notice.json"
+        if updates.read_update_file(path) != key:
+            updates.atomic_json(path, key)
+            return messages.get(status)
+
+
+def codex_event(data):
+    receipt = codex_current()
+    event_name = data.get("hook_event_name")
+    result = hook("codex", data)
+    if not receipt or not WEB or event_name not in ("SessionStart", "PostToolUse"):
+        return result
+    # Each optional side effect must preserve the completed project check.
+    failures = (
+        OSError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        subprocess.SubprocessError,
+    )
+    with (
+        suppress(*failures),
+        updates.update_lock(instance_home("codex") / "hook-observation.lock"),
+    ):
+        folder = instance_home("codex")
+        path = folder / "hook-observed.json"
+        observed = updates.read_update_file(path)
+        if observed.get("digest") != receipt["hook_digest"]:
+            observed = {"digest": receipt["hook_digest"], "revision": HOOK_REVISION}
+        if event_name == "SessionStart":
+            observed["started_at"] = int(time.time())
+        elif (
+            re.fullmatch(MCP_TOOL, data.get("tool_name", ""))
+            and data["tool_name"].endswith("list")
+            and isinstance(unpack(data.get("tool_response")).get("projects"), list)
+        ):
+            observed["read_at"] = int(time.time())
+        updates.atomic_json(path, observed)
+    if event_name == "SessionStart" and ROOT_PEM:
+        with suppress(*failures):
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    "-I",
+                    str(Path(__file__).resolve()),
+                    "--event",
+                    "start",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+    with suppress(*failures):
+        notice = codex_notice()
+        if notice:
+            result.setdefault("systemMessage", notice)
+    return result
+
+
+def codex_background(event_name, hint):
+    receipt = codex_current()
+    if not receipt or not ROOT_PEM:
+        return False
+    folder = instance_home("codex")
+    live = {}
+    with updates.update_lock(update_home("codex") / "check.lock"):
+        if event_name == "idle":
+            if (
+                receipt["connection"] != "bridge"
+                or not policy_auto(folder)
+                or not updates.read_update_file(folder / "last.json").get("staged")
+            ):
+                return False
+            event_name = "start"
+        if event_name == "start" and receipt["connection"] == "bridge":
+            try:
+                with bridge_idle("codex"):
+                    pass
+            except ValueError as exc:
+                if str(exc) != "update_busy_bridge":
+                    raise
+                event_name = "busy_start"
+        result = check_updates(
+            "codex", receipt, event=event_name, hint=hint, verified=live
+        )
+        if result.get("staged") and event_name in ("bridge", "busy_start"):
+            updates.atomic_json(folder / "last.json", {**result, "bridge_active": True})
+    candidate = result.get("candidate")
+    if not candidate and result.get("result") == "current" and live:
+        # Same-version repair is restricted to a signed installer, never a user path.
+        rule = updates.read_update_file(
+            Path.home() / ".openalong/rules/codex.json"
+        ).get("record", {})
+        if rule and not rule.get("paused") and rule.get("version") != live["package"]:
+            candidate = (
+                Path.home() / ".openalong/setup/codex/plugins/openalong/openalong.py"
+            )
+    if candidate and policy_auto(folder):
+        script = Path(candidate)
+        if (
+            not live
+            or not compatible_update(receipt, live)
+            or script.is_symlink()
+            or updates.sha256_hex(script.read_bytes())
+            != live["files"]["openalong.py"]["sha256"]
+            or not verify_hook_candidate(receipt, script.read_bytes())
+            or codex_current() != receipt
+            or receipt.get("client_cli") != shutil.which("codex")
+        ):
+            return False
+        options = (
+            ["update", "--host", "codex", "--automatic"]
+            if result.get("candidate")
+            else ["background", "--host", "codex", "--event", "start"]
+        )
+        subprocess.run(
+            [sys.executable, "-I", str(script), *options],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=True,
+            timeout=110,
+        )
+    return result.get("result") not in (None, "unknown") and result["sequence"] >= hint
+
+
+def codex_hook_main():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--event", choices=("start", "bridge", "idle"))
+    parser.add_argument("--hint", type=int, default=0)
+    args = parser.parse_args()
+    try:
+        if args.event:
+            return 0 if codex_background(args.event, args.hint) else 1
+        result = codex_event(json.load(sys.stdin))
+    except (
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        OSError,
+        subprocess.SubprocessError,
+        http.client.HTTPException,
+        sqlite3.Error,
+    ):
+        if args.event:
+            return 1
+        result = {
+            "systemMessage": "OpenAlong 本地组件未完成核对，请检查安装与启用状态。"
+        }
+    print(compact(result))
+    return 0
+
+
 def installer_bytes(web=None, resource=None, root=None, connector_sha256=None):
     """Assemble a standalone script at build time. Installed copies are already complete."""
     script = Path(__file__).read_bytes()
@@ -634,6 +967,8 @@ def installer_bytes(web=None, resource=None, root=None, connector_sha256=None):
         + b"\ndaily_rules = sys.modules[__name__]\n",
     )
     for name, value in (
+        ("HOOK_REVISION", HOOK_REVISION),
+        ("HOOK_CODE", build_hook_program(web, resource, root)),
         ("WEB", web),
         ("URL", resource),
         ("ROOT_PEM", root),
@@ -665,7 +1000,7 @@ def plugin_files(host, mode="remote", bridge=None, *, script=None, resource=None
         "description": PLUGIN_DESCRIPTION,
     }
     files = {"skills/openalong/SKILL.md": SKILL.encode()}
-    if host in NATIVE:
+    if host == "claude":
         python = shlex.quote(sys.executable) if bridge else "python3"
         # Codex supports this alias of PLUGIN_ROOT for Claude compatibility.
         # Both hosts expand it to the installed cache, not the current project.
@@ -707,18 +1042,42 @@ def marketplace(host, mode="remote", bridge=None, **options):
         "description": PLUGIN_DESCRIPTION,
     }
     index = {"name": MARKET, "plugins": [item]}
+    components = {}
     if host == "codex":
         folder = ".agents/plugins"
         item["source"] = {"source": "local", "path": "./plugins/openalong"}
         item["policy"] = {"installation": "AVAILABLE", "authentication": "ON_INSTALL"}
         item["category"] = "Productivity"
+        program = options.get("script")
+        code = source_values(program)["HOOK_CODE"] if program else build_hook_program()
+        if mode == "remote":
+            code = code.replace("MANUAL_EXPORT = False", "MANUAL_EXPORT = True", 1)
+        hook_files = codex_hook_files(
+            code, sys.executable if mode != "remote" else "python3"
+        )
+        index["plugins"].append(
+            {
+                **item,
+                "name": "openalong-hooks",
+                "version": HOOK_REVISION,
+                "description": "OpenAlong · 本地项目核对与更新检查",
+                "source": {"source": "local", "path": "./plugins/openalong-hooks"},
+            }
+        )
+        components = {
+            "plugins/openalong-hooks/" + name: body for name, body in hook_files.items()
+        }
     else:
         folder = ".codebuddy-plugin" if host == "workbuddy" else ".claude-plugin"
         index["owner"] = {"name": "OpenAlong"}
-    return {folder + "/marketplace.json": compact(index).encode()} | {
-        "plugins/openalong/" + name: contents
-        for name, contents in plugin_files(host, mode, bridge, **options).items()
-    }
+    return (
+        components
+        | {folder + "/marketplace.json": compact(index).encode()}
+        | {
+            "plugins/openalong/" + name: contents
+            for name, contents in plugin_files(host, mode, bridge, **options).items()
+        }
+    )
 
 
 def plugin_zip(host, **options):
@@ -792,6 +1151,13 @@ def client_state(host, root):
         raise ValueError("marketplace_conflict_preserved")
     if any(name.startswith("openalong@") and name != PLUGIN for name in plugins):
         raise ValueError("other_openalong_plugin_preserved")
+    if host == "codex" and any(
+        name.startswith("openalong-hooks@")
+        and name != HOOK_PLUGIN
+        and item.get("enabled") is True
+        for name, item in plugins.items()
+    ):
+        raise ValueError("other_openalong_plugin_preserved")
     return bool(registered), installed, enabled
 
 
@@ -850,6 +1216,8 @@ def source_values(raw):
             if key in (
                 "VERSION",
                 "DAILY_VERSION",
+                "HOOK_REVISION",
+                "HOOK_CODE",
                 "WEB",
                 "URL",
                 "ORIGIN",
@@ -1044,9 +1412,29 @@ def update_summary(host, receipt):
         return {"updates": "different_instance"}
     path = instance_home(host)
     last = updates.read_update_file(path / "last.json")
-    observed = updates.read_update_file(path / "observed.json")
+    # After migration a Hook run no longer identifies the loaded business version.
+    split = host == "codex" and bool(receipt.get("hook_digest"))
+    observed = {} if split else updates.read_update_file(path / "observed.json")
     pending = (update_home(host) / "transaction.json").exists()
+    detail = {}
+    if host == "codex":
+        observed_hook = updates.read_update_file(path / "hook-observed.json")
+        if (
+            not receipt.get("hook_digest")
+            or observed_hook.get("digest") != receipt["hook_digest"]
+        ):
+            observed_hook = {}
+        detail = {
+            "hook_revision": receipt.get("hook_revision"),
+            "hook_trust": "pending_verification",
+            "hook_state": codex_hook_state()
+            if receipt.get("hook_digest")
+            else "legacy",
+            "hook_started_at": observed_hook.get("started_at"),
+            "hook_read_at": observed_hook.get("read_at"),
+        }
     return {
+        **detail,
         "instance": WEB,
         "resource": URL,
         "update_policy": updates.read_update_file(path / "policy.json").get(
@@ -1072,6 +1460,13 @@ def update_summary(host, receipt):
 
 
 def recovery_step(host):
+    if host == "codex":
+        return (
+            "从原实例同一安装包执行 update --host codex 恢复。若涉及迁移、Hook 或权限变化，"
+            "先核对变化，本人同意后执行 update --host codex --approve-changes，"
+            "在 Codex 中审阅 Hook。仍无法恢复时退出客户端，从同一安装包执行 "
+            "uninstall --host codex 后重新安装。不要重放业务请求。"
+        )
     return (
         "重载后用原连接只读核对，再从原实例更新包执行 "
         f"update --host {host} 恢复。若客户端仍无法加载新版，请退出该客户端，"
@@ -1155,7 +1550,7 @@ def policy_auto(path):
     return updates.read_update_file(path / "policy.json").get("policy") == "auto"
 
 
-def check_updates(host, receipt, *, event=None, hint=0):
+def check_updates(host, receipt, *, event=None, hint=0, verified=None):
     if not receipt.get("publisher") or receipt["publisher"] != ROOT_PEM:
         return {"status": "trust_not_established"}
     if receipt.get("origin") != WEB or receipt.get("resource") != URL:
@@ -1186,6 +1581,8 @@ def check_updates(host, receipt, *, event=None, hint=0):
     last.update(checked=now, bridge_active=False)
     try:
         live = updates.latest_release(WEB, URL, ROOT_PEM, folder / "ledger.json")
+        if verified is not None:
+            verified.update(live)
         old = updates.version_tuple(receipt["version"])
         new = updates.version_tuple(live["package"])
         if old > new:
@@ -1233,6 +1630,12 @@ def check_updates(host, receipt, *, event=None, hint=0):
                     or updates.sha256_hex(path.read_bytes()) != desc["sha256"]
                 ):
                     raise ValueError("component_checksum_mismatch")
+            if host == "codex" and not verify_hook_candidate(
+                receipt, (stage / "openalong.py").read_bytes()
+            ):
+                last.update(result="review_required", staged=False)
+                updates.atomic_json(status, last)
+                return last
             last["staged"] = True
             updates.atomic_json(status, last)
             if event == "start" and policy_auto(folder):
@@ -1289,6 +1692,8 @@ def local_status(report):
     action, message = rule_notice(host, rules)
     if report.get("pending"):
         return "needs_attention", report["recovery"]
+    if report.get("hook_state") in ("disabled", "missing"):
+        return "needs_attention", "本地 Hook 组件已停用或缺失，请核对组件设置。"
     if report["status"] == "not_installed":
         return "not_installed", "未安装本地插件，保留已有连接。"
     if (
@@ -1411,6 +1816,8 @@ def run_background(host, event, hint=0):
         or (update_home(host) / "transaction.json").exists()
     ):
         return
+    if host == "codex" and codex_hook_state() != "enabled":
+        return False
     if receipt.get("version") != VERSION or hashes(folder) != receipt.get("files"):
         raise ValueError("unmanaged_or_edited_files_preserved")
     with updates.update_lock(update_home(host) / "check.lock"):
@@ -1486,6 +1893,7 @@ def observe_hook(host, data):
     receipt = read_config(folder / "receipt.json")
     if (
         not receipt
+        or (host == "codex" and receipt.get("hook_digest"))
         or receipt.get("origin") != WEB
         or receipt.get("publisher") != ROOT_PEM
     ):
@@ -1536,7 +1944,122 @@ def observe_hook(host, data):
     return notify_update(host)
 
 
-def recover_update(folder, host, *, uninstall=False):
+def finish_release(host, receipt, live):
+    directory = instance_home(host)
+    if not receipt or receipt.get("publisher") != ROOT_PEM:
+        updates.atomic_json(directory / "policy.json", {"policy": "remind"})
+    updates.atomic_json(
+        directory / "last.json",
+        {
+            "result": "current",
+            "last_success": int(time.time()),
+            "expires": live["expires"],
+            "notes": live["notes"],
+            "sequence": live["sequence"],
+            "package": VERSION,
+            "staged": False,
+        },
+    )
+
+
+def codex_cache_matches(folder, name, version, *, allow_absent=False):
+    updates.version_tuple(version)
+    cache = config_dir("codex") / "plugins/cache" / MARKET / name / version
+    if allow_absent and not cache.exists() and not cache.is_symlink():
+        return True
+    return (
+        cache.is_dir()
+        and not cache.is_symlink()
+        and hashes(cache) == hashes(folder / "plugins" / name)
+    )
+
+
+def check_codex_caches(folder, receipt):
+    split = bool(receipt.get("hook_digest"))
+    if not codex_cache_matches(
+        folder, "openalong", receipt["version"], allow_absent=not split
+    ) or (
+        split
+        and not codex_cache_matches(folder, "openalong-hooks", receipt["hook_revision"])
+    ):
+        raise ValueError("edited_plugin_cache")
+
+
+def resume_codex_activation(folder, previous, current, *, approve_changes, automatic):
+    """Reconcile only a validated interrupted split installation. Never grant trust."""
+    if (
+        automatic
+        or current["version"] != VERSION
+        or current["client_cli"] != shutil.which("codex")
+        or existing_mcp("codex") != (current["connection"] == "existing")
+        or not verify_hook_candidate(current, installer_bytes(resource=URL))
+        or current["files"]["plugins/openalong/openalong.py"]
+        != updates.sha256_hex(installer_bytes(resource=URL))
+    ):
+        raise ValueError("check_native_plugin_before_recovery")
+    if (
+        previous
+        and previous.get("hook_digest") != current["hook_digest"]
+        and not approve_changes
+    ):
+        raise ValueError("review_changed_permissions_and_hooks")
+    checked_source(folder, "codex", current, current["connection"])
+    if ROOT_PEM:
+        with updates.update_lock(update_home("codex") / "check.lock"):
+            live = trusted_candidate("codex", previous, approve_changes=approve_changes)
+            if live["bundle"] != current["bundle"]:
+                raise ValueError("unverified_update_files")
+    # The transaction file is not a trust root. Recreate the expected marketplace.
+    expected = marketplace("codex", current["connection"], folder / CONNECTOR)
+    files = {name: updates.sha256_hex(body) for name, body in expected.items()}
+    if current["connection"] == "bridge":
+        files[CONNECTOR] = CONNECTOR_SHA256
+    if files != current["files"]:
+        raise ValueError("unverified_update_files")
+    registered, installed, enabled = client_state("codex", folder)
+    state = codex_hook_state()
+    if (installed and not enabled) or state == "disabled":
+        raise ValueError("client_changed")
+    if not registered:
+        if previous or installed or state != "missing":
+            raise ValueError("client_changed")
+        invoke("codex", "marketplace", "add", str(folder))
+    for name, plugin, version, registered in (
+        ("openalong", PLUGIN, VERSION, installed),
+        ("openalong-hooks", HOOK_PLUGIN, HOOK_REVISION, state == "enabled"),
+    ):
+        if not registered or not codex_cache_matches(folder, name, version):
+            if registered:
+                # Only the intact prior component may be replaced on retry.
+                prior = folder.with_name("codex.previous")
+                key = "version" if plugin == PLUGIN else "hook_revision"
+                if (
+                    not previous
+                    or not previous.get(key)
+                    or hashes(prior) != previous.get("files")
+                    or not codex_cache_matches(prior, name, previous[key])
+                ):
+                    raise ValueError("edited_plugin_cache")
+            invoke("codex", "add", plugin)
+        if not codex_cache_matches(folder, name, version):
+            raise ValueError("plugin_activation_incomplete")
+    if not all(client_state("codex", folder)) or codex_hook_state() != "enabled":
+        raise ValueError("plugin_activation_incomplete")
+    if ROOT_PEM:
+        finish_release("codex", previous, live)
+    return {
+        "status": "recovered",
+        "host": "codex",
+        "connection": current["connection"],
+        "version": VERSION,
+        "hook_revision": HOOK_REVISION,
+        "load_status": "pending_verification",
+    }
+
+
+def recover_update(
+    folder, host, *, uninstall=False, approve_changes=False, automatic=False
+):
     directory = update_home(host)
     marker = directory / "transaction.json"
     txn = updates.read_update_file(marker)
@@ -1565,6 +2088,16 @@ def recover_update(folder, host, *, uninstall=False):
                 # The owner may explicitly remove this verified installation.
                 # Keep the marker if a native removal command itself fails.
                 return
+            if host == "codex" and current.get("hook_digest"):
+                result = resume_codex_activation(
+                    folder,
+                    txn["old"],
+                    current,
+                    approve_changes=approve_changes,
+                    automatic=automatic,
+                )
+                marker.unlink()
+                return result
             if (
                 all(client_state(host, folder))
                 and observed.get("verified")
@@ -1576,6 +2109,20 @@ def recover_update(folder, host, *, uninstall=False):
         raise ValueError("check_native_plugin_before_recovery")
     if txn.get("phase") != "prepared":
         raise ValueError("unverified_update_files")
+    if not txn["old"] and host == "codex":
+        if folder.exists():
+            if current != txn["new"] or hashes(folder) != current["files"]:
+                raise ValueError("unverified_update_files")
+            updates.atomic_json(marker, {**txn, "phase": "activating"})
+            return recover_update(
+                folder,
+                host,
+                uninstall=uninstall,
+                approve_changes=approve_changes,
+                automatic=automatic,
+            )
+        marker.unlink()
+        return
     if original == txn["old"] and original and hashes(old) == original["files"]:
         if folder.exists():
             if current != txn["new"] or hashes(folder) != current["files"]:
@@ -1605,9 +2152,26 @@ def write_bundle(folder, host, mode, bridge, *, live=None, precommit=None):
     with tempfile.TemporaryDirectory(dir=folder.parent) as tmp:
         stage = Path(tmp) / "source"
         stage.mkdir(mode=0o700)
+        prior = read_config(folder / "receipt.json")
+        hook_files = {
+            p.removeprefix("plugins/openalong-hooks/"): b
+            for p, b in files.items()
+            if p.startswith("plugins/openalong-hooks/")
+        }
+        reuse = (
+            host == "codex"
+            and precommit is not None
+            and prior.get("hook_digest") == hook_digest(hook_files)
+        )
         for name, body in files.items():
             dest = stage / name
             dest.parent.mkdir(parents=True, exist_ok=True)
+            if reuse and name.startswith("plugins/openalong-hooks/"):
+                # Preserve the file identities of the reviewed component.
+                if prior["files"].get(name) != updates.sha256_hex(body):
+                    raise ValueError("unmanaged_or_edited_files_preserved")
+                os.link(folder / name, dest, follow_symlinks=False)
+                continue
             with dest.open("xb") as out:
                 out.write(body)
                 out.flush()
@@ -1622,6 +2186,11 @@ def write_bundle(folder, host, mode, bridge, *, live=None, precommit=None):
             "publisher": ROOT_PEM,
             "client_cli": shutil.which(host),
         }
+        if host == "codex":
+            receipt.update(
+                hook_revision=HOOK_REVISION,
+                hook_digest=hook_digest(hook_files),
+            )
         if live:
             receipt.update(
                 {
@@ -1635,7 +2204,6 @@ def write_bundle(folder, host, mode, bridge, *, live=None, precommit=None):
         marker = update_home(host) / "transaction.json"
         txn = None
         if folder.exists():
-            prior = read_config(folder / "receipt.json")
             if old.is_symlink():
                 raise ValueError("unsafe_setup_path")
             if old.exists():
@@ -1651,6 +2219,14 @@ def write_bundle(folder, host, mode, bridge, *, live=None, precommit=None):
                 "staging": Path(tmp).name,
             }
             updates.atomic_json(marker, txn)
+        elif host == "codex":
+            txn = {
+                "old": {},
+                "new": receipt,
+                "phase": "prepared",
+                "staging": Path(tmp).name,
+            }
+            updates.atomic_json(marker, txn)
         activating = False
 
         def begin_activation():
@@ -1660,9 +2236,18 @@ def write_bundle(folder, host, mode, bridge, *, live=None, precommit=None):
                 activating = True
 
         try:
-            if txn:
+            if txn and txn["old"]:
                 folder.rename(old)
                 updates.update_fsync(folder.parent)
+                if reuse:
+                    # Isolate rollback data before activation. An edit to either
+                    # installation must never modify the other one.
+                    for name in hook_files:
+                        previous = old / "plugins/openalong-hooks" / name
+                        private_copy = Path(tmp) / "backup"
+                        shutil.copy2(previous, private_copy)
+                        os.replace(private_copy, previous)
+                        updates.update_fsync(previous.parent)
             stage.rename(folder)
             updates.update_fsync(folder.parent)
             yield begin_activation
@@ -1670,7 +2255,11 @@ def write_bundle(folder, host, mode, bridge, *, live=None, precommit=None):
                 updates.atomic_json(marker, {**txn, "phase": "committed"})
                 marker.unlink()
         except BaseException:
-            if txn and not activating and old.is_dir():
+            if txn and not activating and not txn["old"]:
+                if folder.exists():
+                    folder.rename(stage)
+                marker.unlink(missing_ok=True)
+            elif txn and not activating and old.is_dir():
                 if folder.exists():
                     folder.rename(stage)
                 old.rename(folder)
@@ -1705,7 +2294,14 @@ def lifecycle(
                 recover_update(base / host, host, uninstall=True)
             elif (directory / "transaction.json").exists():
                 with bridge_idle(host):
-                    recover_update(base / host, host)
+                    recovered = recover_update(
+                        base / host,
+                        host,
+                        approve_changes=approve_changes,
+                        automatic=automatic,
+                    )
+                    if recovered:
+                        return recovered
         result = managed_lifecycle(
             action,
             host,
@@ -1750,7 +2346,13 @@ def managed_lifecycle(
         raise ValueError("unmanaged_install_preserved")
     if installed and not registered:
         raise ValueError("check_orphan_plugin_in_client")
+    split = host == "codex" and bool(receipt.get("hook_digest"))
+    hook_state = codex_hook_state() if host == "codex" else "missing"
+    if host == "codex" and not split and hook_state != "missing":
+        raise ValueError("unmanaged_hook_preserved")
     if action == "uninstall":
+        if split and hook_state != "missing":
+            invoke(host, "remove", HOOK_PLUGIN)
         if installed:
             invoke(
                 host,
@@ -1864,6 +2466,12 @@ def managed_lifecycle(
             return {"status": "remote_only" if existing else "not_installed"}
         if not enabled:
             return {**summary, "status": "disabled"}
+        if split and hook_state == "disabled":
+            return {**summary, "status": "disabled", "hook_state": hook_state}
+        if split and hook_state == "missing":
+            raise ValueError("hook_component_missing")
+        if host == "codex":
+            check_codex_caches(folder, receipt)
         if automatic and receipt.get("client_cli") != shutil.which(host):
             raise ValueError("client_changed")
         checked_source(folder, host, receipt, mode)
@@ -1871,7 +2479,7 @@ def managed_lifecycle(
             raise ValueError("plugin_downgrade")
         if receipt["version"] == VERSION:
             if receipt["files"]["plugins/openalong/openalong.py"] != updates.sha256_hex(
-                installer_bytes()
+                installer_bytes(resource=URL)
             ):
                 raise ValueError("same_version_different_bundle")
             return {**summary, "status": "already_installed"}
@@ -1883,6 +2491,27 @@ def managed_lifecycle(
         raise ValueError("review_changes_then_update")
     updating = bool(receipt and receipt["version"] != VERSION)
     refresh = not receipt or updating
+    hook_change = (
+        host == "codex"
+        and updating
+        and not verify_hook_candidate(receipt, installer_bytes(resource=URL))
+    )
+    if hook_change and (automatic or not approve_changes):
+        if automatic and WEB:
+            path = instance_home(host) / "last.json"
+            last = updates.read_update_file(path)
+            if last.get("package") == VERSION:
+                updates.atomic_json(
+                    path, {**last, "result": "review_required", "staged": False}
+                )
+        raise ValueError("review_changed_permissions_and_hooks")
+    if (
+        hook_change
+        and split
+        and updates.version_tuple(HOOK_REVISION)
+        < updates.version_tuple(receipt["hook_revision"])
+    ):
+        raise ValueError("hook_downgrade")
     if refresh:
         private_folder(base.parent, parent=True)
         private_folder(base)
@@ -1895,6 +2524,10 @@ def managed_lifecycle(
     def precommit():
         if automatic and not policy_auto(instance_home(host)):
             raise ValueError("automatic_updates_disabled")
+        if host == "codex" and codex_hook_state() != hook_state:
+            raise ValueError("client_changed")
+        if host == "codex":
+            check_codex_caches(folder, receipt)
         if not all(client_state(host, folder)) or existing_mcp(host) != existing:
             raise ValueError("client_changed")
         if (
@@ -1930,7 +2563,7 @@ def managed_lifecycle(
             else nullcontext()
         ) as begin_activation,
     ):
-        if updating:
+        if updating or (refresh and host == "codex"):
             begin_activation()
         if not registered:
             invoke(host, "marketplace", "add", str(folder))
@@ -1940,25 +2573,20 @@ def managed_lifecycle(
                 "add" if host == "codex" else "update" if installed else "install",
                 PLUGIN,
             )
+        if host == "codex":
+            if not codex_cache_matches(folder, "openalong", VERSION):
+                raise ValueError("plugin_activation_incomplete")
+            if not receipt or hook_change:
+                invoke(host, "add", HOOK_PLUGIN)
+            if codex_hook_state() != "enabled" or not codex_cache_matches(
+                folder, "openalong-hooks", HOOK_REVISION
+            ):
+                raise ValueError("hook_activation_incomplete")
         registered, active, enabled = client_state(host, folder)
         if not registered or not active or (updating and not enabled):
             raise ValueError("plugin_activation_incomplete")
     if refresh and live:
-        directory = instance_home(host)
-        if not receipt or receipt.get("publisher") != ROOT_PEM:
-            updates.atomic_json(directory / "policy.json", {"policy": "remind"})
-        updates.atomic_json(
-            directory / "last.json",
-            {
-                "result": "current",
-                "last_success": int(time.time()),
-                "expires": live["expires"],
-                "notes": live["notes"],
-                "sequence": live["sequence"],
-                "package": VERSION,
-                "staged": False,
-            },
-        )
+        finish_release(host, receipt, live)
     return {
         "host": host,
         "connection": mode,
@@ -2253,6 +2881,11 @@ def main():
             result["next"] = "请从原实例核对本端安装来源及文件，保留个人修改。"
         if error == "update_busy_bridge":
             result["next"] = bridge_step(host)
+        elif error == "review_changed_permissions_and_hooks" and host == "codex":
+            result["next"] = (
+                "先核对 Hook 与权限变化，本人同意后从原实例安装包执行 "
+                "update --host codex --approve-changes，再在 Codex 中审阅 Hook。"
+            )
         elif error == "check_native_plugin_before_recovery":
             result["next"] = recovery_step(host)
         print(compact(result))

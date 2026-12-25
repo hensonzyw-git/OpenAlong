@@ -72,11 +72,13 @@
         {% if k=='codex' %}
         {% if zh %}
         <p><strong>安装后，请在 Codex 中信任 Hooks。</strong> 桌面 App 直接点输入框旁的 <strong>Review hooks</strong>，或打开 <strong>设置 → Hooks</strong>。使用 Codex CLI 时，在交互会话中输入 <code>/hooks</code>。</p>
-        <p>找到 <code>openalong@openalong-local</code> 的 <code>SessionStart</code>、<code>PostToolUse</code> 和 <code>Stop</code>。核对执行命令后逐项信任。更新后如再次提示，请重新核对。</p>
+        <p>一次安装会添加主插件 <code>openalong@openalong-local</code> 和独立组件 <code>openalong-hooks@openalong-local</code>。首次从单包迁移或更改 Hook 时，请先按<a href="/install.md">安装说明</a>核对变更。普通兼容升级保留 Hook 组件。</p>
+        <p>在 <code>openalong-hooks@openalong-local</code> 下核对 <code>SessionStart</code>、<code>PostToolUse</code> 和 <code>Stop</code> 各出现一次。确认解释器无误且命令以 <code>-I "${CLAUDE_PLUGIN_ROOT}/hook.py"</code> 结尾后，再逐项信任。</p>
         <p>未信任时，项目可能仍可读取，但 Codex 会跳过相应 Hook。<code>doctor</code> 无法确认信任状态。</p>
         {% else %}
         <p><strong>Review and trust the hooks after installation.</strong> In the Codex desktop app, select <strong>Review hooks</strong> next to the message box or open <strong>Settings → Hooks</strong>. In Codex CLI, enter <code>/hooks</code> in an interactive session.</p>
-        <p>Under <code>openalong@openalong-local</code>, find <code>SessionStart</code>, <code>PostToolUse</code> and <code>Stop</code>. Review each command before trusting it. Check again if prompted after an update.</p>
+        <p>One installation adds the main plugin <code>openalong@openalong-local</code> and the separate <code>openalong-hooks@openalong-local</code> component. Before migrating from a single plugin or changing hooks, review the <a href="/install.en.md">setup guide</a>. Routine compatible updates keep the hook component.</p>
+        <p>Under <code>openalong-hooks@openalong-local</code>, check that <code>SessionStart</code>, <code>PostToolUse</code> and <code>Stop</code> each appear once. Verify the interpreter and the command ending <code>-I "${CLAUDE_PLUGIN_ROOT}/hook.py"</code> before trusting each hook.</p>
         <p>Codex skips untrusted hooks even if you can read projects. The <code>doctor</code> command cannot verify hook trust.</p>
         {% endif %}
         {% elif zh %}

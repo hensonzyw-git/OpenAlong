@@ -56,7 +56,7 @@ OTHER_CLIENTS = {
 }
 
 
-def connector(resource):
+def connector(resource, *, codex_hook_sha256=""):
     """Bundle only standard-library client modules. Never include live profiles."""
     modules = {
         "__main__.py": b"from client.openalong_connect import main\nraise SystemExit(main())\n",
@@ -78,6 +78,10 @@ def connector(resource):
         b'PACKAGE_VERSION = "development"',
         ("PACKAGE_VERSION = " + repr(agent_setup.VERSION)).encode(),
     )
+    modules[bridge] = modules[bridge].replace(
+        b'CODEX_HOOK_SHA256 = ""',
+        ("CODEX_HOOK_SHA256 = " + repr(codex_hook_sha256)).encode(),
+    )
     out = io.BytesIO()
     with ZipFile(out, "w") as archive:
         for path, content in modules.items():
@@ -86,7 +90,10 @@ def connector(resource):
 
 
 def release(origin, resource, root):
-    bridge = connector(resource)
+    program = agent_setup.build_hook_program(origin, resource, root)
+    bridge = connector(
+        resource, codex_hook_sha256=plugin_update.sha256_hex(program.encode())
+    )
     return {
         "openalong.py": agent_setup.installer_bytes(
             origin, resource, root, plugin_update.sha256_hex(bridge)
@@ -317,6 +324,9 @@ def instructions(origin, resource, command, version, source, *, signed, zh):
 
 - 将 HOST 换为 codex 或 claude。先用 `python3 -I openalong.py doctor --host HOST` 核对本端。
 - 首装 `python3 -I openalong.py install --host HOST`。使用已核对的新安装器升级 `python3 -I openalong.py update --host HOST --source {origin}`。{update_guide(signed, True)}
+- 在 Codex 中，安装器一次添加主插件 openalong@openalong-local 和独立组件 openalong-hooks@openalong-local。Hook 不另建账号连接。手动导入 Codex ZIP 时需从同一市场分别添加两项，不能依靠手动导入自动升级。Claude Code 仍使用一个插件。
+- Codex 首次从单包迁移或变更 Hook 组件时，先说明脚本、事件和权限的变化。仅在本人确认后，从原实例经签名核验的新版安装包运行 `python3 -I openalong.py update --host codex --approve-changes --source {origin}`。未核验签名时停下并联系维护者。该选项仅确认本次安装变更。普通兼容升级保留原 Hook 组件，无需此选项。
+- 若 Codex 安装中断，保留原目录，用 doctor 核对两项注册情况，按提示用同一核验包恢复。来源或文件不符时停止。不要混用多个版本或重复提交业务请求。
 - 已有连接先试读。仅本地桥接缺少有效登录时运行 `python3 -I openalong.py login --host HOST`，由本人在系统浏览器确认，凭据使用 macOS 钥匙串。重复登录可能取消待处理的申请。仅本人明确要求切换桥接账号时才加 --new-connection。
 
 ### 本端日用规则
@@ -325,13 +335,13 @@ def instructions(origin, resource, command, version, source, *, signed, zh):
 
 ## 重载及验证
 
-- Codex 桌面 App 在输入框旁点 **Review hooks** 或打开 **设置 → Hooks**，Codex CLI 输入 `/hooks`。本人核对 openalong@openalong-local 的 SessionStart、PostToolUse、Stop 均调用插件的 openalong.py hook --host codex 后逐项信任。更新后提示时重新审阅。Claude Code 用 `/hooks` 只读查看来源和命令，遵守该端许可。
+- Codex 桌面 App 在输入框旁点 **Review hooks** 或打开 **设置 → Hooks**，Codex CLI 输入 `/hooks`。本人核对 openalong-hooks@openalong-local 的 SessionStart、PostToolUse、Stop 各出现一次，使用预期解释器且命令以 `-I "${{CLAUDE_PLUGIN_ROOT}}/hook.py"` 结尾后逐项信任。若来源重复或命令不符，停止并核对。Hook 已触发不能单独证明主插件已加载。Claude Code 用 `/hooks` 只读查看来源和命令，遵守该端许可。
 - 默认只读自检。重开会话后，获准时用 project_list 和选定项目的 project_context 核对事实，或按相关主题用 recall_memory 读取既有偏好。区分未连接、登录失效、无权、空账号和只读。拒绝后停止，不建项、不试写、不触发恢复或业务操作。用户另行要求迁入时再按插件 Skill 预览和确认。
 - 项目可读时仍须检查当前工具清单。project_append 缺 mode 时停止追加，不换模式。历史查询缺 topic 或 before_id 时说明受限范围。仅在工具目录过旧时，在 ChatGPT 原连接设置的「管理应用」中刷新工具，再重开 Codex 会话核对。仅重载本地插件不能刷新云端定义。无需删除连接，不能用试写代替验证。
 - 已有业务调用明确被客户端审批拦截时，说明哪些内容未保存，请本人核对该端审批设置。不得代批或降低审批要求。服务明确拒绝时按错误核对参数、主动开关或目标项目权限。
 - 遇到 -32603、internal_error 或回执不明时，写入可能已完成。仅在原授权内核对原项目，没有记录号时先查上下文或检索，再按候选记录号核对内容和状态。查空仍待核对，不换连接、不重发。区分客户端完成事件、HTTP 状态和服务 request_id，缺失就标明未知。缺少完成事件不能证明未发起，请求号也不能证明已保存。成功回执须 status=recorded 且 record_id 非空，异端按号回读核对。
 - 日常只显示 OpenAlong {version} 和本端状态，说明还需做什么。缺少实际加载或使用证据时写待核验。仅在诊断详情列出安装与加载版本、上次核验时间、读取、写入、Hook 信任和 Git 补漏。共用连接的设备分别核对。仅两个插件端有 Git 补漏，须有提交证据和权限，实际保存需回执与回读。纯讨论漏记无法保证恢复。
-- 完整卸载时先处理日用规则，再用 `python3 -I openalong.py uninstall --host HOST` 移除本端插件。移除规则会保留已有 Skill 和权限。彻底撤权由本人在 Console 断开连接，先说明共享连接影响。
+- 完整卸载时先处理日用规则，再用 `python3 -I openalong.py uninstall --host HOST` 移除本端受管插件。Codex 会一起移除主插件和 Hook 组件。手动导入的两项请从原入口分别移除。移除规则会保留已有 Skill 和权限。彻底撤权由本人在 Console 断开连接，先说明共享连接影响。
 
 ## 供本人手动导入的内容
 
@@ -378,6 +388,9 @@ Only for clients needing the local installer. Verify the site and MCP resource. 
 
 - Replace HOST with codex or claude. Inspect this client with `python3 -I openalong.py doctor --host HOST`.
 - First installation uses `python3 -I openalong.py install --host HOST`. From the verified new installer use `python3 -I openalong.py update --host HOST --source {origin}` to upgrade. {update_guide(signed, False)}
+- On Codex, the installer adds openalong@openalong-local for skills and tool access and openalong-hooks@openalong-local for hooks. The hooks need no additional account connection. For a manual Codex ZIP import, add both from the same marketplace. Manual imports do not receive managed updates. Claude Code still uses one plugin.
+- Before migrating from a single Codex plugin or changing its hook component, explain changes to scripts, events and permissions. Verify the signature of the new installer from the original instance. If you cannot, stop and contact the operator. Once the owner agrees, run `python3 -I openalong.py update --host codex --approve-changes --source {origin}`. This approves only that installation change. Routine compatible updates keep the hook component and need no such flag.
+- If Codex setup stops midway, keep the original directories, check both registrations with doctor and follow the recovery instructions using the same verified package. Stop on source or file conflicts. Never mix versions or replay business requests.
 - Test reads with an existing connection first. Only if the local bridge needs a login, run `python3 -I openalong.py login --host HOST`. The owner confirms in the system browser and credentials use macOS Keychain. Repeating authorization can cancel pending requests. Only add --new-connection if the owner asks to switch bridge accounts.
 
 ### Persistent rules for this client
@@ -386,13 +399,13 @@ Only for clients needing the local installer. Verify the site and MCP resource. 
 
 ## Reload and verify
 
-- On Codex desktop select **Review hooks** or **Settings → Hooks**. In Codex CLI enter `/hooks`. Have the user verify that SessionStart, PostToolUse and Stop from openalong@openalong-local run the plugin's openalong.py hook --host codex command before trusting each. Review again when prompted after updates. Claude Code uses `/hooks` for read-only inspection. Respect client approvals.
+- On Codex desktop select **Review hooks** or **Settings → Hooks**. In Codex CLI enter `/hooks`. Have the owner verify that SessionStart, PostToolUse and Stop each appear once under openalong-hooks@openalong-local. Check the interpreter and command ending `-I "${{CLAUDE_PLUGIN_ROOT}}/hook.py"` before trusting each hook. Stop on duplicate sources or unexpected commands. A hook run alone cannot verify that the main plugin loaded. Claude Code uses `/hooks` for read-only inspection. Respect client approvals.
 - Use a read-only check in a fresh session. With permission, use project_list and project_context on a selected project, or recall_memory on a relevant topic. Distinguish missing connection, expired login, restricted access, an empty account and read-only access. Respect refusal. Never create projects, test writes, recover records or run business actions during diagnostics. Only preview and confirm imports separately on request.
 - If project_append lacks mode, stop appending. Never substitute another mode. Report history limitations if topic or before_id is missing. Only for an outdated catalog, refresh tools in the original ChatGPT app settings and verify in a new Codex session. Reloading a local plugin alone does not refresh hosted metadata. Keep the existing connection. Do not send a test write.
 - If client approval blocked a write, identify the unsaved work and ask the owner to check that client's settings. Never approve on the owner's behalf or relax approval requirements. For an explicit server rejection, check inputs, proactive recording settings and target permissions.
 - A write may have completed despite -32603, internal_error or a missing receipt. Check the original project within existing access. If the record ID is missing, use context or search to find candidates, then verify content and status by ID. Empty results remain inconclusive. Do not switch connections or resend. Distinguish client completion, HTTP status and server request_id. Mark missing evidence as unknown. A missing completion event cannot rule out an attempt. A request ID alone cannot confirm a write. A success receipt requires status=recorded and a nonempty record_id. Verify by that ID on the other client.
 - Show OpenAlong {version}, this client's status and any remaining action. Flag unverified loading or use. Keep installed and loaded versions, last successful verification, reads, writes, hook trust and Git recovery in diagnostic details. Verify devices sharing a connection separately. Only the two plugin clients offer Git recovery, subject to authorization, commit evidence, receipts and readback. Missed discussions may be unrecoverable.
-- For full removal handle managed rules first, then run `python3 -I openalong.py uninstall --host HOST` for the local plugin. Removing rules preserves the skill and permissions. Explain shared impact before the owner revokes a connection in the Console.
+- For full removal handle managed rules first, then run `python3 -I openalong.py uninstall --host HOST` for managed plugins. On Codex this removes the main plugin and its hook component together. For manual imports remove both through the original import interface. Removing rules preserves the skill and permissions. Explain shared impact before the owner revokes a connection in the Console.
 
 ## Manual fields for the owner
 

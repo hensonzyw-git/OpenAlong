@@ -59,17 +59,17 @@ def test_public_landing_and_same_origin_assets(domain):
 
 
 def test_home_changelog_for_guests_and_members(domain, monkeypatch):
-    monkeypatch.setattr(release_info, "PRODUCT_VERSION", "0.3.10")
+    monkeypatch.setattr(release_info, "PRODUCT_VERSION", "0.3.11")
     item = {
-        "product": "0.3.10",
+        "product": "0.3.11",
         "issued": 1797955320,
-        "package": "0.3.10",
+        "package": "0.3.11",
         "origin": ROOT,
         "resource": domain.resource,
         "notes": "publisher-only",
         "history": [
             {"version": f"0.3.{n}", "date": "2026-12-21", "notes": "internal-only"}
-            for n in range(10)
+            for n in range(11)
         ],
     }
     assets = {"openalong.py": b"installer", setup_site.BRIDGE: b"bridge"}
@@ -92,15 +92,18 @@ def test_home_changelog_for_guests_and_members(domain, monkeypatch):
         zh = web.get("/?lang=zh", follow_redirects=True).text
         assert "Changelog" in en and "版本更新记录" not in en
         assert "版本更新记录" in zh and "Changelog" not in zh
-        assert "One version now covers" in en
-        assert "统一版本号" in zh
+        assert (
+            "three hooks in a separate component" in en
+            and "One version now covers" in en
+        )
+        assert "首次迁移需手动确认" in zh and "统一版本号" in zh
         for page in (en, zh):
             assert "publisher-only" not in page and "internal-only" not in page
             assert 'datetime="2026-12-22"' in page
             latest, older = page.split('id="changelog"')[1].split("<details>")
-            assert "OpenAlong 0.3.10" in latest and "OpenAlong 0.3.9" not in latest
-            assert older.count("<time ") == 10
-            assert older.index("OpenAlong 0.3.9") < older.index("OpenAlong 0.3.0")
+            assert "OpenAlong 0.3.11" in latest and "OpenAlong 0.3.10" not in latest
+            assert older.count("<time ") == 11
+            assert older.index("OpenAlong 0.3.10") < older.index("OpenAlong 0.3.0")
             assert (
                 "控制台查看完整更新说明" not in page
                 and "full release notes" not in page
@@ -108,11 +111,11 @@ def test_home_changelog_for_guests_and_members(domain, monkeypatch):
 
 
 def test_changelog_filters_history_without_changing_the_manifest(monkeypatch):
-    monkeypatch.setattr(release_info, "PRODUCT_VERSION", "0.3.11")
+    monkeypatch.setattr(release_info, "PRODUCT_VERSION", "0.3.12")
     release = {
-        "product": "0.3.11",
+        "product": "0.3.12",
         "issued": 1797955320,
-        "package": "0.3.11",
+        "package": "0.3.12",
         "history": [
             {"version": version, "date": day, "notes": "private"}
             for version, day in (
@@ -122,7 +125,7 @@ def test_changelog_filters_history_without_changing_the_manifest(monkeypatch):
                 ("0.3.10", ""),
                 ("0.3.10", "2026-12-22"),
                 ("0.3.10", "2026-12-20"),
-                ("0.3.11", "2026-12-15"),
+                ("0.3.12", "2026-12-15"),
                 ("0.4.0", "2026-12-21"),
             )
         ],
@@ -132,7 +135,7 @@ def test_changelog_filters_history_without_changing_the_manifest(monkeypatch):
     rows = release_info.public_changelog(release)
     assert json.dumps(release) == original
     assert [(r["version"], r["date"]) for r in rows] == [
-        ("0.3.11", "2026-12-22"),
+        ("0.3.12", "2026-12-22"),
         ("0.3.10", "2026-12-22"),
         ("0.3.6", "2026-12-21"),
     ]

@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -209,6 +210,28 @@ def test_plugin_packages(host):
             str(Path.home()).encode() not in z.read(name) for name in z.namelist()
         )
         if host in setup.NATIVE:
+            if host == "codex":
+                assert prefix + "hooks/hooks.json" not in z.namelist()
+                index = json.loads(z.read(".agents/plugins/marketplace.json"))
+                assert [item["name"] for item in index["plugins"]] == [
+                    "openalong",
+                    "openalong-hooks",
+                ]
+                prefix = "plugins/openalong-hooks/"
+                assert {
+                    p.removeprefix(prefix) for p in z.namelist() if p.startswith(prefix)
+                } == {
+                    ".codex-plugin/plugin.json",
+                    "hook.py",
+                    "hooks/hooks.json",
+                }
+                manifest = json.loads(z.read(prefix + ".codex-plugin/plugin.json"))
+                assert manifest["name"] == "openalong-hooks"
+                assert "mcpServers" not in manifest and "skills" not in manifest
+                assert (
+                    index["plugins"][1]["source"]["path"] == "./plugins/openalong-hooks"
+                )
+                assert index["plugins"][1]["version"] == manifest["version"]
             assert set(json.loads(z.read(prefix + "hooks/hooks.json"))["hooks"]) == {
                 "SessionStart",
                 "PostToolUse",
@@ -253,6 +276,23 @@ def test_remote_or_ambiguous_requires_explicit_target(monkeypatch):
     monkeypatch.delenv("SSH_CONNECTION")
     monkeypatch.setenv("CLAUDECODE", "1")
     assert setup.detect()["host"] is None
+
+
+def test_foreign_hook_plugin_blocks_duplicate_install(monkeypatch, private_home):
+    config = setup.config_dir("codex") / "config.toml"
+    config.parent.mkdir()
+    original = (
+        f'[mcp_servers.openalong]\nurl="{setup.URL}"\n'
+        '[plugins."openalong-hooks@another-market"]\nenabled=true\n'
+    )
+    config.write_text(original)
+    monkeypatch.setattr(
+        setup, "invoke", lambda *args: pytest.fail("native registration")
+    )
+    with pytest.raises(ValueError, match="other_openalong_plugin_preserved"):
+        setup.lifecycle("install", "codex")
+    assert config.read_text() == original
+    assert not (private_home / ".openalong/setup/codex").exists()
 
 
 def test_never_adopt_conflicting_or_edited_install(monkeypatch, private_home):
@@ -435,46 +475,81 @@ def test_interrupted_and_already_recorded(repo, run_hook):
     assert not send("Stop", session="resume")
 
 
-def test_resume_native_failure_and_preserve_mcp(private_home, monkeypatch):
+@pytest.mark.parametrize("interrupted", [setup.PLUGIN, setup.HOOK_PLUGIN])
+def test_resume_native_failure_and_preserve_mcp(private_home, monkeypatch, interrupted):
     config = setup.config_dir("codex") / "config.toml"
     config.parent.mkdir()
     manual = f'[mcp_servers.openalong]\nurl="{setup.URL}"\n[mcp_servers.other]\ncommand="keep"\n'
     config.write_text(manual)
     folder = private_home / ".openalong" / "setup" / "codex"
     source = f"[marketplaces.{setup.MARKET}]\nsource={json.dumps(str(folder))}\n"
-    installed = f'[plugins."{setup.PLUGIN}"]\nenabled=true\n'
+    installed = set()
     commands = []
 
     def invoke(host, *args):
         assert host == "codex"
-        commands.append(args[0])
-        if args[:2] == ("marketplace", "add"):
-            config.write_text(manual + source)
-        elif args[:2] == ("marketplace", "remove"):
+        commands.append(args)
+        if args[:2] == ("marketplace", "remove"):
+            assert not installed
             config.write_text(manual)
-        elif args[0] == "remove":
-            config.write_text(manual + source)
-        elif commands.count("add") == 1:
-            raise ValueError("interrupted")
-        else:
-            config.write_text(manual + source + installed)
+            return
+        if args[0] in ("add", "remove"):
+            plugin = args[1]
+            name = plugin.split("@")[0]
+            cache = config.parent / "plugins/cache" / setup.MARKET / name
+            if args[0] == "remove":
+                installed.remove(plugin)
+                shutil.rmtree(cache)
+            else:
+                if plugin == interrupted and commands.count(("add", plugin)) == 1:
+                    raise ValueError("interrupted")
+                installed.add(plugin)
+                src = folder / "plugins" / name
+                version = json.loads((src / ".codex-plugin/plugin.json").read_text())[
+                    "version"
+                ]
+                shutil.copytree(src, cache / version)
+        config.write_text(
+            manual
+            + source
+            + "".join(f'[plugins."{key}"]\nenabled=true\n' for key in sorted(installed))
+        )
 
     monkeypatch.setattr(setup, "invoke", invoke)
     monkeypatch.setattr(setup.shutil, "which", lambda name: name)
     with pytest.raises(ValueError, match="interrupted"):
         setup.lifecycle("install", "codex")
-    assert setup.lifecycle("doctor", "codex")["status"] == "incomplete"
-    assert setup.lifecycle("install", "codex")["connection"] == "existing"
+    report = setup.lifecycle("doctor", "codex")
+    marker = setup.update_home("codex") / "transaction.json"
+    assert marker.exists() and report["local_status"] == "needs_attention"
+    if interrupted == setup.PLUGIN:
+        assert report["status"] == "incomplete"
+    else:
+        assert setup.codex_hook_state() == "missing"
+    recovered = setup.lifecycle("install", "codex")
+    assert recovered["status"] == "recovered" and recovered["connection"] == "existing"
+    assert not marker.exists()
     assert not (folder / "plugins/openalong/.mcp.json").exists()
     assert setup.lifecycle("install", "codex")["status"] == "already_installed"
     assert setup.lifecycle("login", "codex")["status"] == "existing_connection"
     assert setup.lifecycle("doctor", "codex")["status"] == "installed"
-    assert commands == ["marketplace", "add", "add"]
+    assert commands == [
+        ("marketplace", "add", str(folder)),
+        ("add", setup.PLUGIN),
+        ("add", interrupted),
+        ("add", setup.HOOK_PLUGIN),
+    ]
     simulate_update(monkeypatch)
     with pytest.raises(ValueError, match="review_changes"):
         setup.lifecycle("install", "codex")
     assert setup.lifecycle("update", "codex")["status"] == "updated"
+    assert commands[4:] == [("add", setup.PLUGIN)]
     assert setup.lifecycle("uninstall", "codex")["status"] == "uninstalled"
+    assert set(commands[5:7]) == {
+        ("remove", setup.PLUGIN),
+        ("remove", setup.HOOK_PLUGIN),
+    }
+    assert commands[7:] == [("marketplace", "remove", setup.MARKET)]
     assert setup.lifecycle("uninstall", "codex")["status"] == "not_installed"
     assert config.read_text() == manual
     assert not folder.exists()
@@ -708,7 +783,14 @@ def test_plugin_hook_protocol(repo, run_hook, host, prefix, shape):
 
     rid, send = run_hook
     bundle = setup.plugin_files(host)
-    hooks = json.loads(bundle["hooks/hooks.json"])["hooks"]
+    if host == "codex":
+        assert "hooks/hooks.json" not in bundle
+        hooks_bundle = setup.marketplace(host)
+        hooks = json.loads(hooks_bundle["plugins/openalong-hooks/hooks/hooks.json"])[
+            "hooks"
+        ]
+    else:
+        hooks = json.loads(bundle["hooks/hooks.json"])["hooks"]
     matcher = hooks["PostToolUse"][0]["matcher"]
     assert (
         setup.daily_rules.PROJECT_RULES in bundle["skills/openalong/SKILL.md"].decode()
@@ -727,7 +809,13 @@ def test_plugin_hook_protocol(repo, run_hook, host, prefix, shape):
     # The plugin path can contain spaces. Never use cwd as the package root.
     root = repo.parent / "plugin cache"
     root.mkdir()
-    (root / "openalong.py").write_bytes(bundle["openalong.py"])
+    if host == "codex":
+        (root / "hook.py").write_bytes(hooks_bundle["plugins/openalong-hooks/hook.py"])
+        for event in ("SessionStart", "PostToolUse", "Stop"):
+            command = hooks[event][0]["hooks"][0]["command"]
+            assert shlex.split(command)[1:] == ["-I", "${CLAUDE_PLUGIN_ROOT}/hook.py"]
+    else:
+        (root / "openalong.py").write_bytes(bundle["openalong.py"])
     command = hooks["SessionStart"][0]["hooks"][0]["command"]
     parts = [
         s.replace("${CLAUDE_PLUGIN_ROOT}", str(root)) for s in shlex.split(command)

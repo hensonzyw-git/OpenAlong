@@ -92,12 +92,27 @@ def verify_versions(assets, resource):
         == values.get("VERSION")
         == values.get("DAILY_VERSION")
         and agent_setup.bridge_origin(bridge) == (resource, PRODUCT_VERSION)
+        and values.get("HOOK_REVISION") == agent_setup.HOOK_REVISION
+        and values.get("HOOK_CODE")
+        == agent_setup.build_hook_program(values["WEB"], resource, values["ROOT_PEM"])
+        and values.get("CONNECTOR_SHA256")
+        == update.sha256_hex(assets[agent_setup.CONNECTOR])
     ):
         raise ValueError("release_version_mismatch")
     for host in agent_setup.EXPORT:
         with zipfile.ZipFile(io.BytesIO(assets[f"openalong-{host}.zip"])) as bundle:
             names = bundle.namelist()
-            (plugin,) = (name for name in names if name.endswith("/plugin.json"))
+            if host == "codex":
+                expected = agent_setup.marketplace(
+                    host, script=script, resource=resource
+                )
+                if sorted(names) != sorted(expected) or any(
+                    bundle.read(path) != body for path, body in expected.items()
+                ):
+                    raise ValueError("release_version_mismatch")
+                plugin = "plugins/openalong/.codex-plugin/plugin.json"
+            else:
+                (plugin,) = (name for name in names if name.endswith("/plugin.json"))
             if (
                 update.unique_json(bundle.read(plugin))["version"] != PRODUCT_VERSION
                 or bundle.read(str(Path(plugin).parent.parent / "openalong.py"))
@@ -109,7 +124,10 @@ def verify_versions(assets, resource):
                     name for name in names if name.endswith("/marketplace.json")
                 )
                 entries = update.unique_json(bundle.read(market))["plugins"]
-                if len(entries) != 1 or entries[0]["version"] != PRODUCT_VERSION:
+                if (
+                    len(entries) != (2 if host == "codex" else 1)
+                    or entries[0]["version"] != PRODUCT_VERSION
+                ):
                     raise ValueError("release_version_mismatch")
 
 

@@ -11,7 +11,9 @@ from . import plugin_update
 
 RELEASE_HEADER = "OpenAlong-Release"
 NOTES = (
-    "服务、插件和日用规则统一使用一个版本号。本次第四代规则仅同步版本号，正文未变。"
+    "Codex 的三个 Hook 由独立本地组件提供，普通兼容升级保留已审阅的组件。"
+    "从单包迁移时请先核对变化，确认后手动更新，再到 Codex 审阅新来源。"
+    "Hook 或权限发生变化仍需本人确认。第四代日用规则只更新版本标记，正文未变。"
     "Codex 和 Claude Code 在新会话检查更新，随包桥接也能在通信时发现新版。"
     "已选自动安装的兼容端会更新插件，并补齐同代托管规则。其他端按安装说明导入或刷新。"
     "首次托管、跨代升级和 Hook 信任仍需本人确认。仅升级插件保留个人指令。"
@@ -52,6 +54,13 @@ def release_date(issued):
 
 # Public summaries only. A publisher's full notes belong in the Console.
 PUBLIC_SUMMARIES = {
+    "0.3.11": (
+        "Codex 的三个 Hook 已拆分到独立组件。首次迁移需手动确认并审阅新来源，后续兼容升级保留原组件。",
+        (
+            "Codex now keeps its three hooks in a separate component. Confirm the first "
+            "migration and review the new source. Compatible updates keep the component in place."
+        ),
+    ),
     "0.3.10": (
         "服务、插件和日用规则统一版本号。已开启自动更新的 Codex 和 Claude Code 可在新会话跟进，规则跨代仍需确认。",
         (

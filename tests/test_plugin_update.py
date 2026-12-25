@@ -6,6 +6,7 @@ import shutil
 import sys
 import time
 import tomllib
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -239,14 +240,28 @@ def native(host, home, mode):
     config = home / ".claude"
     config.joinpath("plugins").mkdir(exist_ok=True)
 
+    cache = home / ".codex/plugins/cache" / agent_setup.MARKET
+    plugins = {}
+
+    def save_codex(registered=True):
+        text = (
+            f'[marketplaces.openalong-local]\nsource="{registry}"\n'
+            if registered
+            else ""
+        )
+        if mode == "existing":
+            text += f'[mcp_servers.openalong]\nurl="{RESOURCE}"\n'
+        for name, enabled in plugins.items():
+            text += f'[plugins."{name}"]\nenabled={str(enabled).lower()}\n'
+        codex.write_text(text)
+
     def write(active, enabled=True):
         if host == "codex":
-            text = f'[marketplaces.openalong-local]\nsource="{registry}"\n'
-            if mode == "existing":
-                text += f'[mcp_servers.openalong]\nurl="{RESOURCE}"\n'
             if active:
-                text += f'[plugins."openalong@openalong-local"]\nenabled={str(enabled).lower()}\n'
-            codex.write_text(text)
+                plugins[agent_setup.PLUGIN] = enabled
+            else:
+                plugins.pop(agent_setup.PLUGIN, None)
+            save_codex()
         else:
             (config / "plugins/known_marketplaces.json").write_text(
                 json.dumps({"openalong-local": {"source": {"path": str(registry)}}})
@@ -276,8 +291,33 @@ def native(host, home, mode):
 
     def hook(name, *args):
         assert host == name
-        calls.append(args[0])
-        write(args[0] != "marketplace")
+        calls.append(args)
+        if host == "claude":
+            write(args[0] != "marketplace")
+            return
+        if args[0] == "marketplace":
+            if args[1] == "remove":
+                assert not plugins
+            save_codex(registered=args[1] == "add")
+            return
+        action, plugin = args
+        assert plugin in (agent_setup.PLUGIN, agent_setup.HOOK_PLUGIN)
+        package = plugin.split("@")[0]
+        target = cache / package
+        if action == "add":
+            src = registry / "plugins" / package
+            manifest = json.loads((src / ".codex-plugin/plugin.json").read_text())
+            assert manifest["name"] == package
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(src, target / manifest["version"])
+            plugins[plugin] = True
+        else:
+            assert action == "remove"
+            del plugins[plugin]
+            if target.exists():
+                shutil.rmtree(target)
+        save_codex()
 
     return registry, calls, hook, write
 
@@ -525,8 +565,6 @@ def test_upgrade_from_legacy_and_next_release(
         + '\nraise RuntimeError("never import")'
     )
     if mode == "bridge":
-        import zipfile
-
         with zipfile.ZipFile(registry / agent_setup.CONNECTOR, "w") as archive:
             archive.writestr(
                 "client/openalong_connect.py",
@@ -569,13 +607,25 @@ def test_upgrade_from_legacy_and_next_release(
     )
     write(True)
     with pytest.raises(ValueError, match="confirm_original_source"):
-        a.lifecycle("update", host)
+        a.lifecycle("update", host, approve_changes=True)
     with pytest.raises(ValueError, match="confirm_root"):
-        a.lifecycle("update", host, source=WEB, trust_root="unknown")
+        a.lifecycle(
+            "update", host, source=WEB, trust_root="unknown", approve_changes=True
+        )
     assert not calls
-    assert (
-        a.lifecycle("update", host, source=WEB, trust_root=pin)["status"] == "updated"
+    options = {"source": WEB, "trust_root": pin}
+    if host == "codex":
+        with pytest.raises(ValueError, match="review_changed_permissions_and_hooks"):
+            a.lifecycle("update", host, **options)
+        assert not calls and json.loads(receipt.read_text())["version"] == "0.1.0"
+        options["approve_changes"] = True
+    assert a.lifecycle("update", host, **options)["status"] == "updated"
+    migration = (
+        [("add", a.PLUGIN), ("add", a.HOOK_PLUGIN)]
+        if host == "codex"
+        else [("update", a.PLUGIN)]
     )
+    assert calls == migration
     assert a.lifecycle("update", host)["status"] == "already_installed"
     old = json.loads(receipt.read_text())
     assert old["origin"] == WEB and old["resource"] == RESOURCE and old["publisher"]
@@ -593,7 +643,7 @@ def test_upgrade_from_legacy_and_next_release(
     assert not traffic
     a.lifecycle("settings", host, policy="auto")
     assert "candidate" not in a.lifecycle("check", host)
-    assert len(calls) == 1
+    assert calls == migration
     with pytest.raises(ValueError, match="automatic_updates_disabled"):
         a.lifecycle("settings", host, policy="remind")
         b.lifecycle("update", host, automatic=True)
@@ -602,7 +652,7 @@ def test_upgrade_from_legacy_and_next_release(
     last.unlink()
     staged = a.check_updates(host, old, event="bridge")
     assert staged["staged"] and "candidate" not in staged
-    assert len(calls) == 1
+    assert calls == migration
     ready = a.check_updates(host, old, event="start")
     candidate = load_installer(Path(ready["candidate"]), monkeypatch)
     monkeypatch.setattr(candidate, "update_get", getter(server, traffic))
@@ -618,13 +668,338 @@ def test_upgrade_from_legacy_and_next_release(
         candidate.lifecycle("update", host, automatic=True)["status"]
         == "already_installed"
     )
-    assert calls == (["add", "add"] if host == "codex" else ["update", "update"])
+    expected = migration + [("add" if host == "codex" else "update", a.PLUGIN)]
+    assert calls == expected
     assert candidate.lifecycle("settings", host)["loaded_version"] is None
     with pytest.raises(ValueError, match="plugin_downgrade"):
         a.lifecycle("update", host)
     write(True, False)
     assert candidate.lifecycle("update", host)["status"] == "disabled"
-    assert len(calls) == 2
+    assert calls == expected
+
+
+@pytest.fixture
+def codex_upgrade(sources, profile, monkeypatch, tmp_path):
+    first, second, pin, _ = sources
+    registry, calls, invoke, _ = native("codex", profile, "existing")
+    old = load_installer(tmp_path / "first" / PACKAGE / "openalong.py", monkeypatch)
+    new = load_installer(
+        tmp_path / "second" / NEXT_PACKAGE / "openalong.py", monkeypatch
+    )
+    for installer, release in ((old, first), (new, second)):
+        monkeypatch.setattr(installer, "invoke", invoke)
+        monkeypatch.setattr(installer, "update_get", getter(release, []))
+    old.lifecycle("install", "codex", trust_root=pin)
+    old.lifecycle("settings", "codex", policy="auto")
+    assert calls == [
+        ("marketplace", "add", str(registry)),
+        ("add", old.PLUGIN),
+        ("add", old.HOOK_PLUGIN),
+    ]
+    calls.clear()
+    return SimpleNamespace(
+        old=old,
+        new=new,
+        calls=calls,
+        invoke=invoke,
+        registry=registry,
+        receipt=registry / "receipt.json",
+        cache=profile / ".codex/plugins/cache" / old.MARKET,
+        config=profile / ".codex/config.toml",
+        marker=old.update_home("codex") / "transaction.json",
+    )
+
+
+def test_codex_disabled_component_stays_disabled(codex_upgrade, monkeypatch):
+    state = codex_upgrade
+    old, new = state.old, state.new
+    contents = state.config.read_text()
+    section = f'[plugins."{old.HOOK_PLUGIN}"]\nenabled='
+    assert section + "true" in contents
+    disabled = contents.replace(section + "true", section + "false")
+    state.config.write_text(disabled)
+    before = state.receipt.read_bytes()
+    assert (
+        new.lifecycle("update", "codex", approve_changes=True)["status"] == "disabled"
+    )
+    monkeypatch.setattr(old, "update_get", lambda *a: pytest.fail("disabled check"))
+    old.run_background("codex", "start")
+    assert state.config.read_text() == disabled
+    assert state.receipt.read_bytes() == before
+    assert not state.calls and not state.marker.exists()
+
+
+def test_codex_update_does_not_replace_edited_cache_or_restore_removed_hook(
+    codex_upgrade,
+):
+    state = codex_upgrade
+    receipt = u.read_update_file(state.receipt)
+    script = state.cache / "openalong-hooks" / receipt["hook_revision"] / "hook.py"
+    script.write_text("local edit")
+    for automatic in (False, True):
+        with pytest.raises(ValueError, match="edited_plugin_cache"):
+            state.new.lifecycle("update", "codex", automatic=automatic)
+        assert script.read_text() == "local edit" and not state.calls
+    state.invoke("codex", "remove", state.old.HOOK_PLUGIN)
+    with pytest.raises(ValueError, match="hook_component_missing"):
+        state.new.lifecycle("update", "codex", approve_changes=True)
+    assert state.calls == [("remove", state.old.HOOK_PLUGIN)]
+    assert u.read_update_file(state.receipt) == receipt and not state.marker.exists()
+
+
+def test_codex_two_automatic_updates_preserve_hook_package(
+    codex_upgrade, sources, keys, tmp_path, monkeypatch
+):
+    state = codex_upgrade
+    old, new = state.old, state.new
+    _, second, pin, now = sources
+    receipt = u.read_update_file(state.receipt)
+    hooks = state.cache / "openalong-hooks" / receipt["hook_revision"]
+    source_hooks = state.registry / "plugins/openalong-hooks"
+    originals = old.hashes(hooks)
+    assert set(originals) == {
+        ".codex-plugin/plugin.json",
+        "hooks/hooks.json",
+        "hook.py",
+    }
+    assert originals == old.hashes(source_hooks)
+
+    def hook_files():
+        # A byte-for-byte rewrite would still replace or touch trusted files.
+        snapshot = {}
+        for root in (source_hooks, hooks):
+            for name in originals:
+                path = root / name
+                stat = path.stat()
+                snapshot[path] = (stat.st_ino, stat.st_mtime_ns)
+        return snapshot
+
+    original_files = hook_files()
+    assert receipt["hook_digest"] and receipt["hook_revision"] == old.HOOK_REVISION
+    initial_config = state.config.read_bytes()
+    # Release 2 increments the product version. Release 3 also updates the skill.
+    version = next_patch(NEXT_PACKAGE)
+    with monkeypatch.context() as patch:
+        set_build_version(patch, version)
+        module = tmp_path / "updated_agent_setup.py"
+        source = Path(agent_setup.__file__).read_text()
+        text = "Synthetic business feature."
+        module.write_text(
+            source.replace(
+                "def digest(value):", f"SKILL += {text!r}\n\ndef digest(value):"
+            )
+        )
+        patch.setattr(agent_setup, "__file__", str(module))
+        patch.setattr(agent_setup, "SKILL", agent_setup.SKILL + text)
+        third = make_release(
+            second, pin, keys[1], 3, now + 2, now + 3600, prior=tmp_path / "second"
+        )
+    write_set(tmp_path / "third", third)
+    latest = load_installer(tmp_path / "third" / version / "openalong.py", monkeypatch)
+    monkeypatch.setattr(latest, "invoke", state.invoke)
+    for previous, installer, release in ((old, new, second), (new, latest, third)):
+        for mod in (previous, installer):
+            monkeypatch.setattr(mod, "update_get", getter(release, []))
+        current = u.read_update_file(state.receipt)
+        found = previous.check_updates("codex", current, event="start")
+        assert (
+            Path(found["candidate"]).read_bytes()
+            == Path(installer.__file__).read_bytes()
+        )
+        assert (
+            installer.lifecycle("update", "codex", automatic=True)["status"]
+            == "updated"
+        )
+        updated = u.read_update_file(state.receipt)
+        assert updated["version"] == installer.VERSION
+        assert updated["hook_revision"] == receipt["hook_revision"]
+        assert updated["hook_digest"] == receipt["hook_digest"]
+        assert old.hashes(source_hooks) == old.hashes(hooks) == originals
+        assert hook_files() == original_files
+        backup = state.registry.with_name("codex.previous") / "plugins/openalong-hooks"
+        assert old.hashes(backup) == originals
+        assert all(
+            not (backup / name).samefile(source_hooks / name) for name in originals
+        )
+        assert state.config.read_bytes() == initial_config
+    assert state.calls == [("add", old.PLUGIN)] * 2
+    skill = state.cache / "openalong" / version / "skills/openalong/SKILL.md"
+    assert text in skill.read_text()
+
+
+def test_codex_command_change_requires_consent_even_at_same_revision(
+    codex_upgrade, monkeypatch
+):
+    state = codex_upgrade
+    old, new = state.old, state.new
+    previous = u.read_update_file(state.receipt)
+    hook_path = "plugins/openalong-hooks/hooks/hooks.json"
+    # Selecting a different interpreter changes the executable command.
+    monkeypatch.setattr(sys, "executable", str(Path.home() / "other python"))
+    for options in (
+        {},
+        {"automatic": True},
+        {"automatic": True, "approve_changes": True},
+    ):
+        with pytest.raises(ValueError, match="review_changed_permissions_and_hooks"):
+            new.lifecycle("update", "codex", **options)
+        assert not state.calls and not state.marker.exists()
+        assert u.read_update_file(state.receipt) == previous
+    assert new.lifecycle("update", "codex", approve_changes=True)["status"] == "updated"
+    current = u.read_update_file(state.receipt)
+    assert current["hook_revision"] == previous["hook_revision"]
+    assert current["hook_digest"] != previous["hook_digest"]
+    assert current["files"][hook_path] != previous["files"][hook_path]
+    assert state.calls == [("add", old.PLUGIN), ("add", old.HOOK_PLUGIN)]
+
+
+@pytest.mark.parametrize("revision", ["unchanged", "next", "rollback"])
+def test_codex_signed_hook_change_blocks_automatic_installation(
+    codex_upgrade, sources, keys, tmp_path, monkeypatch, revision
+):
+    state = codex_upgrade
+    old = state.old
+    first, _, pin, now = sources
+    previous = u.read_update_file(state.receipt)
+    target = {
+        "unchanged": old.HOOK_REVISION,
+        "next": next_patch(old.HOOK_REVISION),
+        "rollback": "0.0.1",
+    }[revision]
+    # A signed change to the hook program, with the same host events and permissions.
+    with monkeypatch.context() as patch:
+        set_build_version(patch, NEXT_PACKAGE)
+        patch.setattr(agent_setup, "HOOK_REVISION", target)
+        patch.setattr(
+            agent_setup, "CHECK_SCOPE", agent_setup.CHECK_SCOPE + " New check."
+        )
+        signed = make_release(
+            first, pin, keys[1], 2, now + 1, now + 3600, prior=tmp_path / "first"
+        )
+    write_set(tmp_path / "alternate", signed)
+    candidate = load_installer(
+        tmp_path / "alternate" / NEXT_PACKAGE / "openalong.py", monkeypatch
+    )
+    monkeypatch.setattr(candidate, "invoke", state.invoke)
+    for mod in (old, candidate):
+        monkeypatch.setattr(mod, "update_get", getter(signed, []))
+    assert old.HOOK_CODE != candidate.HOOK_CODE
+    for event in ("bridge", "start"):
+        result = old.check_updates("codex", previous, event=event)
+        assert result["result"] == "review_required"
+        assert not result["staged"] and "candidate" not in result
+    for automatic in (True, False):
+        with pytest.raises(ValueError, match="review_changed_permissions_and_hooks"):
+            candidate.lifecycle("update", "codex", automatic=automatic)
+    assert state.calls == [] and u.read_update_file(state.receipt) == previous
+    if revision == "rollback":
+        with pytest.raises(ValueError, match="hook_downgrade"):
+            candidate.lifecycle("update", "codex", approve_changes=True)
+        assert state.calls == [] and u.read_update_file(state.receipt) == previous
+        return
+    result = candidate.lifecycle("update", "codex", approve_changes=True)
+    assert result["status"] == "updated"
+    assert state.calls == [("add", old.PLUGIN), ("add", old.HOOK_PLUGIN)]
+    updated = u.read_update_file(state.receipt)
+    assert updated["hook_revision"] == target
+    assert updated["hook_digest"] != previous["hook_digest"]
+    assert (
+        state.cache / "openalong-hooks" / target / "hook.py"
+    ).read_text() == candidate.HOOK_CODE
+
+
+@pytest.fixture
+def legacy_codex(codex_upgrade):
+    state = codex_upgrade
+    old = state.old
+    # Recreate a signed-source installation with the pre-split directory layout.
+    state.invoke("codex", "remove", old.HOOK_PLUGIN)
+    root = state.registry / "plugins"
+    plugin = root / "openalong"
+    (plugin / "hooks").mkdir()
+    (plugin / "hooks/hooks.json").write_bytes(
+        old.plugin_files("claude")["hooks/hooks.json"].replace(
+            b"--host claude", b"--host codex"
+        )
+    )
+    shutil.rmtree(root / "openalong-hooks")
+    market = state.registry / ".agents/plugins/marketplace.json"
+    index = u.read_update_file(market)
+    index["plugins"] = index["plugins"][:1]
+    u.atomic_json(market, index)
+    legacy = u.read_update_file(state.receipt)
+    del legacy["hook_revision"], legacy["hook_digest"]
+    legacy["files"] = old.hashes(state.registry)
+    u.atomic_json(state.receipt, legacy)
+    state.invoke("codex", "add", old.PLUGIN)
+    state.calls.clear()
+    return state, legacy
+
+
+@pytest.mark.parametrize("relative", ["openalong.py", "hooks/hooks.json"])
+def test_codex_migration_keeps_local_edits_in_legacy_cache(legacy_codex, relative):
+    state, legacy = legacy_codex
+    cached = state.cache / "openalong" / legacy["version"] / relative
+    source = state.registry / "plugins/openalong" / relative
+    assert cached.read_bytes() == source.read_bytes()
+    cached.write_text("user's local changes")
+    with pytest.raises(ValueError, match="edited_plugin_cache"):
+        state.new.lifecycle("update", "codex", approve_changes=True)
+    assert not state.calls and not state.marker.exists()
+    assert cached.read_text() == "user's local changes"
+    assert u.read_update_file(state.receipt) == legacy
+    assert state.old.hashes(state.registry) == legacy["files"]
+
+
+def test_codex_legacy_migration_interrupted_after_main_activation(
+    legacy_codex, profile, monkeypatch
+):
+    state, legacy = legacy_codex
+    old, new = state.old, state.new
+    checkpoint = profile / ".openalong/checks/codex.sqlite"
+    checkpoint.parent.mkdir(exist_ok=True)
+    checkpoint.write_bytes(b"synthetic checkpoint")
+    instructions = profile / ".codex/AGENTS.md"
+    instructions.write_text("Keep my instructions.")
+    for options in (
+        {},
+        {"automatic": True},
+        {"automatic": True, "approve_changes": True},
+    ):
+        with pytest.raises(ValueError, match="review_changed_permissions_and_hooks"):
+            new.lifecycle("update", "codex", **options)
+        assert u.read_update_file(state.receipt) == legacy
+        assert not state.calls and not state.marker.exists()
+
+    def interrupt(host, *args):
+        if args == ("add", new.HOOK_PLUGIN):
+            assert not list(state.cache.rglob("hooks.json"))
+            raise OSError("interrupted between components")
+        state.invoke(host, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(new, "invoke", interrupt)
+        with pytest.raises(OSError, match="between components"):
+            new.lifecycle("update", "codex", approve_changes=True)
+    assert state.marker.exists() and state.calls == [("add", old.PLUGIN)]
+    assert (
+        u.read_update_file(state.registry.parent / "codex.previous/receipt.json")
+        == legacy
+    )
+    with pytest.raises(ValueError, match="check_native_plugin_before_recovery"):
+        new.lifecycle("update", "codex", automatic=True)
+    with pytest.raises(ValueError, match="review_changed_permissions_and_hooks"):
+        new.lifecycle("update", "codex")
+    assert state.marker.exists() and state.calls == [("add", old.PLUGIN)]
+    result = new.lifecycle("update", "codex", approve_changes=True)
+    assert result["status"] == "recovered"
+    assert not state.marker.exists()
+    assert state.calls == [("add", old.PLUGIN), ("add", old.HOOK_PLUGIN)]
+    assert new.lifecycle("settings", "codex")["update_policy"] == "auto"
+    assert u.read_update_file(state.receipt)["version"] == NEXT_PACKAGE
+    assert len(list(state.cache.rglob("hooks.json"))) == 1
+    assert checkpoint.read_bytes() == b"synthetic checkpoint"
+    assert instructions.read_text() == "Keep my instructions."
 
 
 def test_automatic_checks_offline_privacy_and_scope(
@@ -697,7 +1072,11 @@ def test_no_install_on_duplicate_or_tampered_files(
         monkeypatch.setattr(mod, "update_get", getter(data, []))
     assert a.lifecycle("install", "codex", trust_root=pin)["status"] == "installed"
     assert a.lifecycle("install", "codex")["status"] == "already_installed"
-    assert len(calls) == 2
+    assert calls == [
+        ("marketplace", "add", str(registry)),
+        ("add", a.PLUGIN),
+        ("add", a.HOOK_PLUGIN),
+    ]
     local = tmp_path / ".codex/config.toml"
     local.parent.mkdir()
     local.write_text('[mcp_servers.openalong]\nurl="https://second.invalid/mcp/"\n')
@@ -715,23 +1094,25 @@ def test_no_install_on_duplicate_or_tampered_files(
     installer.write_bytes(installer.read_bytes() + b"\n")
     with pytest.raises(ValueError, match="checksum"):
         b.lifecycle("update", "codex")
-    assert len(calls) == 2 and old.read_bytes() == backup
+    assert len(calls) == 3 and old.read_bytes() == backup
 
 
-def test_update_recovery_and_loaded_evidence(sources, profile, monkeypatch, tmp_path):
+def test_claude_update_recovery_and_loaded_evidence(
+    sources, profile, monkeypatch, tmp_path
+):
     first, second, pin, _ = sources
-    registry, calls, hook, _ = native("codex", profile, "existing")
+    registry, calls, hook, _ = native("claude", profile, "existing")
     a = load_installer(tmp_path / "first" / PACKAGE / "openalong.py", monkeypatch)
     b = load_installer(tmp_path / "second" / NEXT_PACKAGE / "openalong.py", monkeypatch)
     for mod, data in ((a, first), (b, second)):
         monkeypatch.setattr(mod, "invoke", hook)
         monkeypatch.setattr(mod, "update_get", getter(data, []))
-    a.lifecycle("install", "codex", trust_root=pin)
-    marker = a.update_home("codex") / "transaction.json"
+    a.lifecycle("install", "claude", trust_root=pin)
+    marker = a.update_home("claude") / "transaction.json"
     old = json.loads((registry / "receipt.json").read_text())
     a.atomic_json(marker, {"old": old, "phase": "prepared", "new": {}})
-    registry.rename(registry.parent / "codex.previous")
-    a.recover_update(registry, "codex")
+    registry.rename(registry.parent / "claude.previous")
+    a.recover_update(registry, "claude")
     assert old == json.loads((registry / "receipt.json").read_text())
 
     def interrupt(*args):
@@ -739,14 +1120,14 @@ def test_update_recovery_and_loaded_evidence(sources, profile, monkeypatch, tmp_
 
     monkeypatch.setattr(b, "invoke", interrupt)
     with pytest.raises(RuntimeError):
-        b.lifecycle("update", "codex")
-    assert b.lifecycle("settings", "codex")["pending"]
-    assert b.lifecycle("doctor", "codex")["local_status"] == "needs_attention"
-    assert "更新中断" in b.notify_update("codex") and not b.notify_update("codex")
+        b.lifecycle("update", "claude")
+    assert b.lifecycle("settings", "claude")["pending"]
+    assert b.lifecycle("doctor", "claude")["local_status"] == "needs_attention"
+    assert "更新中断" in b.notify_update("claude") and not b.notify_update("claude")
     with pytest.raises(ValueError, match="check_native_plugin"):
-        b.lifecycle("update", "codex")
+        b.lifecycle("update", "claude")
     assert old == json.loads(
-        (registry.parent / "codex.previous/receipt.json").read_text()
+        (registry.parent / "claude.previous/receipt.json").read_text()
     )
     assert len(calls) == 2
     with monkeypatch.context() as patch:
@@ -754,20 +1135,20 @@ def test_update_recovery_and_loaded_evidence(sources, profile, monkeypatch, tmp_
         patch.setattr(
             b.subprocess, "Popen", lambda command, **kwargs: started.append(command)
         )
-        b.observe_hook("codex", {"hook_event_name": "SessionStart"})
+        b.observe_hook("claude", {"hook_event_name": "SessionStart"})
         assert started[0][-2:] == ["--event", "start"]
-    assert b.lifecycle("doctor", "codex")["loaded_version"] == NEXT_PACKAGE
-    assert b.lifecycle("doctor", "codex")["verified_version"] is None
+    assert b.lifecycle("doctor", "claude")["loaded_version"] == NEXT_PACKAGE
+    assert b.lifecycle("doctor", "claude")["verified_version"] is None
     b.observe_hook(
-        "codex",
+        "claude",
         {
             "hook_event_name": "PostToolUse",
             "tool_name": "mcp__openalong__project_list",
             "tool_response": {"structuredContent": {"projects": []}},
         },
     )
-    assert b.lifecycle("doctor", "codex")["verified_version"] == NEXT_PACKAGE
-    assert b.lifecycle("update", "codex")["status"] == "already_installed"
+    assert b.lifecycle("doctor", "claude")["verified_version"] == NEXT_PACKAGE
+    assert b.lifecycle("update", "claude")["status"] == "already_installed"
     assert not marker.exists() and len(calls) == 2
 
 
@@ -802,15 +1183,16 @@ def test_interrupted_upgrade_preserves_retry_or_explicit_removal(
             patch.setattr(b, "invoke", failed)
         with pytest.raises((OSError, b.subprocess.TimeoutExpired)):
             b.lifecycle("update", "codex")
-    assert len(calls) == 2
+    assert len(calls) == 3
     if phase == "prepared":
         assert not marker.exists() and (registry / "receipt.json").read_bytes() == old
         assert b.lifecycle("update", "codex")["status"] == "updated"
-        assert len(calls) == 3
+        assert len(calls) == 4 and calls[-1] == ("add", a.PLUGIN)
     else:
-        with pytest.raises(ValueError, match="check_native_plugin"):
-            b.lifecycle("update", "codex")
-        assert marker.exists() and len(calls) == 2
+        assert marker.exists() and len(calls) == 3
+        assert b.lifecycle("settings", "codex")["pending"]
+        assert b.lifecycle("doctor", "codex")["local_status"] == "needs_attention"
+        assert "更新中断" in b.notify_update("codex") and not b.notify_update("codex")
         assert "uninstall --host codex" in b.lifecycle("settings", "codex")["recovery"]
         with monkeypatch.context() as patch:
             patch.setattr(b, "invoke", failed)
@@ -818,12 +1200,28 @@ def test_interrupted_upgrade_preserves_retry_or_explicit_removal(
                 b.lifecycle("uninstall", "codex")
         assert marker.exists()
         assert b.lifecycle("uninstall", "codex")["status"] == "uninstalled"
-        assert calls[-2:] == ["remove", "marketplace"] and not registry.exists()
+        assert set(calls[-3:-1]) == {("remove", a.PLUGIN), ("remove", a.HOOK_PLUGIN)}
+        assert calls[-1] == ("marketplace", "remove", a.MARKET)
+        assert not registry.exists()
         assert not marker.exists()
 
 
+def bind_codex_bridge(registry, version, monkeypatch):
+    """Use the exact entry point digest pinned by the standalone connector."""
+    path = registry / "plugins/openalong-hooks/hook.py"
+    digest = u.sha256_hex(path.read_bytes())
+    with zipfile.ZipFile(registry / agent_setup.CONNECTOR) as bundle:
+        connector = bundle.read("client/openalong_connect.py").decode()
+        assert f"CODEX_HOOK_SHA256 = {digest!r}" in connector.splitlines()
+    monkeypatch.setattr(openalong_connect, "CODEX_HOOK_SHA256", digest)
+    monkeypatch.setattr(openalong_connect, "PACKAGE_VERSION", version)
+    monkeypatch.setattr(openalong_connect, "RESOURCE", RESOURCE)
+    return path
+
+
+@pytest.mark.parametrize("worker", ["installer", "hook"])
 def test_running_bridge_stages_once_and_installs_after_clean_exit(
-    sources, profile, monkeypatch, tmp_path, capsys
+    sources, profile, monkeypatch, tmp_path, capsys, worker
 ):
     first, second, pin, _ = sources
     host = "codex"
@@ -840,8 +1238,10 @@ def test_running_bridge_stages_once_and_installs_after_clean_exit(
         monkeypatch.setattr(mod, "invoke", hook)
         monkeypatch.setattr(mod, "update_get", getter(second, traffic))
     idle = []
-    monkeypatch.setattr(openalong_connect, "PACKAGE_VERSION", a.VERSION)
-    monkeypatch.setattr(openalong_connect, "RESOURCE", RESOURCE)
+    entry = bind_codex_bridge(registry, a.VERSION, monkeypatch)
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    packaged = load_installer(entry, monkeypatch)
+    monkeypatch.setattr(packaged, "update_get", getter(second, traffic))
     monkeypatch.setattr(openalong_connect, "LocalKeychain", lambda _: None)
     monkeypatch.setattr(sys, "argv", ["bridge", "serve", "--host", host])
     launch = a.subprocess.run
@@ -849,17 +1249,31 @@ def test_running_bridge_stages_once_and_installs_after_clean_exit(
     def run(cmd, *args, **kwargs):
         if "--automatic" not in cmd:
             return launch(cmd, *args, **kwargs)
-        assert b.lifecycle("update", host, automatic=True)["status"] == "updated"
+        assert cmd[:2] == [sys.executable, "-I"]
+        assert cmd[3:] == ["update", "--host", host, "--automatic"]
+        selected = Path(cmd[2])
+        assert selected.is_relative_to(a.instance_home(host))
+        assert selected.read_bytes() == Path(b.__file__).read_bytes()
+        candidate = load_installer(selected, monkeypatch)
+        monkeypatch.setattr(candidate, "invoke", hook)
+        monkeypatch.setattr(candidate, "update_get", getter(second, traffic))
+        result = candidate.lifecycle("update", host, automatic=True)
+        assert result["status"] == "updated"
+
+    def background(event, hint=0):
+        if worker == "hook":
+            return packaged.codex_background(event, hint)
+        return a.run_background(host, event, hint=hint)
 
     def serve(self):
-        a.run_background(host, "start", hint=2)
+        background("start", hint=2)
         count = len(traffic)
         assert count and "桥接" in a.notify_update(host)
-        a.run_background(host, "start")
-        assert len(traffic) == count + 4 and len(calls) == 2
+        background("start")
+        assert len(traffic) == count + 4 and len(calls) == 3
         # Another session leaves first. Our shared lock must still prevent installation.
-        a.run_background(host, "idle")
-        assert len(calls) == 2
+        background("idle")
+        assert len(calls) == 3
         with pytest.raises(ValueError, match="update_busy_bridge"):
             b.lifecycle("update", host)
         # Exercise the packaged CLI's error filtering and guidance, both
@@ -882,16 +1296,25 @@ def test_running_bridge_stages_once_and_installs_after_clean_exit(
     real_popen = a.subprocess.Popen
 
     def spawn(command, *args, **kwargs):
-        if "background" not in command:
+        if "--event" not in command:
             return real_popen(command, *args, **kwargs)
+        assert command == [
+            sys.executable,
+            "-I",
+            str(entry),
+            "--event",
+            "idle",
+            "--hint",
+            "0",
+        ]
         idle.append(command[command.index("--event") + 1])
 
     monkeypatch.setattr(a.subprocess, "Popen", spawn)
     monkeypatch.setattr(a.subprocess, "run", run)
     assert openalong_connect.main() == 0
     assert idle == ["idle"]
-    a.run_background(host, idle[0])
-    assert len(calls) == 3
+    assert background(idle[0], 0)
+    assert len(calls) == 4 and calls[-1] == ("add", a.PLUGIN)
     assert json.loads((registry / "receipt.json").read_text())["version"] == b.VERSION
 
 
@@ -969,9 +1392,18 @@ def test_service_only_release_updates_every_marker(sources, monkeypatch, tmp_pat
     prior, current = installers
     assert prior.DAILY_TEXT == current.DAILY_TEXT
     assert prior.DAILY_GENERATION == current.DAILY_GENERATION
-    for host in agent_setup.NATIVE:
-        path = "hooks/hooks.json"
-        assert prior.plugin_files(host)[path] == current.plugin_files(host)[path]
+    path = "hooks/hooks.json"
+    assert prior.plugin_files("claude")[path] == current.plugin_files("claude")[path]
+    prefix = "plugins/openalong-hooks/"
+
+    def hooks(app):
+        assert path not in app.plugin_files("codex")
+        return {
+            k: v for k, v in app.marketplace("codex").items() if k.startswith(prefix)
+        }
+
+    assert len(hooks(prior)) == 3
+    assert hooks(prior) == hooks(current)
 
 
 def test_release_version_mismatch_is_not_signed(sources, keys, tmp_path, monkeypatch):
@@ -992,6 +1424,14 @@ def test_release_version_mismatch_is_not_signed(sources, keys, tmp_path, monkeyp
         make_release(
             first, pin, keys[1], 2, now + 10, now + 3600, prior=tmp_path / "first"
         )
+
+
+def codex_hook_identity(installer):
+    files = installer.codex_hook_files(installer.HOOK_CODE, sys.executable)
+    return {
+        "hook_revision": installer.HOOK_REVISION,
+        "hook_digest": installer.hook_digest(files),
+    }
 
 
 def test_two_instances_only_receive_their_own_release(
@@ -1031,6 +1471,7 @@ def test_two_instances_only_receive_their_own_release(
             "version": old["package"],
             "bundle": old["bundle"],
             "host": host,
+            **codex_hook_identity(installer),
         }
         calls = []
 
@@ -1073,6 +1514,7 @@ def test_check_interval_and_recovery_after_failed_download(
         "connection": "existing",
         "version": PACKAGE,
         "bundle": u.unique_json(first["release.json"])["bundle"],
+        **codex_hook_identity(installer),
     }
     calls = []
     monkeypatch.setattr(installer, "update_get", getter(first, calls))
@@ -1259,7 +1701,7 @@ def test_bridge_retries_failed_check_and_coalesces_successful_hints(
 ):
     first, _, pin, _ = sources
     host = "codex"
-    _, _, hook, _ = native(host, profile, "bridge")
+    registry, _, hook, _ = native(host, profile, "bridge")
     installer = load_installer(
         tmp_path / "first" / PACKAGE / "openalong.py", monkeypatch
     )
@@ -1267,12 +1709,19 @@ def test_bridge_retries_failed_check_and_coalesces_successful_hints(
     monkeypatch.setattr(installer, "invoke", hook)
     monkeypatch.setattr(installer, "update_get", getter(first, []))
     installer.lifecycle("install", host, trust_root=pin)
-    monkeypatch.setattr(openalong_connect, "PACKAGE_VERSION", PACKAGE)
-    monkeypatch.setattr(openalong_connect, "RESOURCE", RESOURCE)
+    entry = bind_codex_bridge(registry, PACKAGE, monkeypatch)
     launched = []
     status = None
 
     def spawn(command, **kwargs):
+        assert command[:-1] == [
+            sys.executable,
+            "-I",
+            str(entry),
+            "--event",
+            "bridge",
+            "--hint",
+        ]
         launched.append(command[-1])
         return SimpleNamespace(poll=lambda: status)
 
@@ -1286,6 +1735,17 @@ def test_bridge_retries_failed_check_and_coalesces_successful_hints(
     status = 0
     bridge.check_version(5)
     bridge.check_version(6)
+    assert launched == ["5", "5", "6"]
+    # A matching edited receipt cannot replace the connector's pinned executable.
+    entry.write_text("edited")
+    bridge.check_version(7)
+    receipt_file = registry / "receipt.json"
+    receipt = u.read_update_file(receipt_file)
+    receipt["files"]["plugins/openalong-hooks/hook.py"] = u.sha256_hex(
+        entry.read_bytes()
+    )
+    u.atomic_json(receipt_file, receipt)
+    bridge.check_version(8)
     assert launched == ["5", "5", "6"]
 
 
@@ -1348,9 +1808,18 @@ def test_current_plugin_rechecks_only_unfinished_managed_rules(
     assert target.read_bytes() == original.replace(
         PACKAGE.encode(), NEXT_PACKAGE.encode()
     )
-    assert b.lifecycle("doctor", host)["local_status"] == "reload_required"
+    report = b.lifecycle("doctor", host)
+    if host == "claude":
+        assert report["local_status"] == "reload_required"
+        assert report["loaded_version"] == PACKAGE
+    else:
+        # A pre-split observation cannot identify the currently loaded business plugin.
+        assert report["local_status"] == "pending_verification"
+        assert report["loaded_version"] is None and report["verified_version"] is None
     u.atomic_json(observed, {"version": NEXT_PACKAGE, "verified": NEXT_PACKAGE})
     report = b.lifecycle("doctor", host)
+    if host == "codex":
+        assert report["loaded_version"] is None and report["verified_version"] is None
     assert report["daily_rules"]["loaded_version"] is None
     assert report["local_status"] == "pending_verification"
     with monkeypatch.context() as patch:

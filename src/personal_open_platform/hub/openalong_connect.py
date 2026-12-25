@@ -24,6 +24,7 @@ from .wire_values import encode, now
 RESOURCE = ""
 ORIGIN = RESOURCE.removesuffix("/mcp/")
 PACKAGE_VERSION = "development"
+CODEX_HOOK_SHA256 = ""
 SCOPES = ("platform.use", "memory.write", "project.append", "service.request")
 HOSTS = {"codex": ("Codex", 49673), "claude": ("Claude Code", 49674)}
 
@@ -186,7 +187,12 @@ class Bridge:
             if status is None or (status == 0 and current - self.checked < 300):
                 return
         folder = Path.home() / ".openalong/setup" / self.host
-        installer = "plugins/openalong/openalong.py"
+        split = self.host == "codex" and bool(CODEX_HOOK_SHA256)
+        installer = (
+            "plugins/openalong-hooks/hook.py"
+            if split
+            else "plugins/openalong/openalong.py"
+        )
         script = folder / installer
         try:
             receipt = json.loads((folder / "receipt.json").read_bytes())
@@ -197,6 +203,14 @@ class Bridge:
                 or receipt.get("connection") != "bridge"
                 or folder.is_symlink()
                 or script.is_symlink()
+                or (
+                    split
+                    and (
+                        script.parent.is_symlink()
+                        or script.parent.parent.is_symlink()
+                        or receipt["files"][installer] != CODEX_HOOK_SHA256
+                    )
+                )
                 or hashlib.sha256(script.read_bytes()).hexdigest()
                 != receipt["files"][installer]
             ):
@@ -206,9 +220,7 @@ class Bridge:
                     sys.executable,
                     "-I",
                     str(script),
-                    "background",
-                    "--host",
-                    self.host,
+                    *([] if split else ["background", "--host", self.host]),
                     "--event",
                     "idle" if idle else "bridge",
                     "--hint",

@@ -66,6 +66,7 @@ def test_hook_review_guidance_by_client(site, tmp_path):
         codex = page.text.split('data-host="codex"')[1].split("<details>")[0]
         claude = page.text.split('data-host="claude"')[1].split("</section>")[0]
         assert "/hooks" in claude and "Review hooks" not in claude
+        assert "openalong-hooks@openalong-local" not in claude
         assert ("只读" if zh else "read-only") in claude
         guide = web.get(path)
         assert guide.status_code == 200
@@ -75,7 +76,16 @@ def test_hook_review_guidance_by_client(site, tmp_path):
             assert ("设置 → Hooks" if zh else "Settings → Hooks") in text
             assert "Codex CLI" in text and "/hooks" in text
             assert "openalong@openalong-local" in text
+            assert "openalong-hooks@openalong-local" in text
+            assert '-I "${CLAUDE_PLUGIN_ROOT}/hook.py"' in unescape(text)
+            assert "openalong.py hook --host codex" not in text
             assert all(h in text for h in ("SessionStart", "PostToolUse", "Stop"))
+        for text in [guide.text] + ([readme] if zh else []):
+            assert "Codex ZIP" in text
+            assert "update --host codex --approve-changes" in text
+            assert "update --host HOST --approve-changes" not in text
+            assert ("恢复" if zh else "recovery instructions") in text
+            assert ("分别移除" if zh else "remove both") in text
 
 
 def test_unsigned_instructions_match_published_packages(site, tmp_path):
@@ -118,7 +128,13 @@ def test_unsigned_instructions_match_published_packages(site, tmp_path):
         subprocess.run(
             [sys.executable, "-I", str(path), "--help"], capture_output=True, check=True
         )
-    assert r.content == connector(site.resource)
+    expected = agent_setup.build_hook_program(ROOT, site.resource, "")
+    values = agent_setup.source_values((tmp_path / "openalong.py").read_bytes())
+    assert values["HOOK_CODE"] == expected
+    assert values["CONNECTOR_SHA256"] == hashlib.sha256(r.content).hexdigest()
+    assert r.content == connector(
+        site.resource, codex_hook_sha256=hashlib.sha256(expected.encode()).hexdigest()
+    )
     with ZipFile(tmp_path / BRIDGE) as z:
         assert site.resource.encode() in z.read("client/openalong_connect.py")
         assert all(
@@ -531,6 +547,8 @@ def test_signed_guides_and_offline_bundle_show_one_release(
         assert guide.splitlines()[0] == f"{title} {label}"
         assert sources[2] in guide and sources[2] in page
         assert "settings --host HOST --policy auto" in guide
+        assert f"update --host codex --approve-changes --source {WEB}" in guide
+        assert "openalong-hooks@openalong-local" in page
         assert "0.1.0" in guide and "doctor" in guide
         assert ("桥接占用" if lang == "zh" else "busy bridge") in guide
     bundle = build(tmp_path, WEB, RESOURCE)
