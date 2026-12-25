@@ -11,6 +11,8 @@ from . import plugin_update
 
 RELEASE_HEADER = "OpenAlong-Release"
 NOTES = (
+    "Codex 现在能识别 OpenAlong 独立连接的项目回执。各连接分别核对权限和提交。"
+    "此次 Hook 匹配范围有变化，需手动升级并在 Codex 中重新审阅。"
     "Codex 的三个 Hook 由独立本地组件提供，普通兼容升级保留已审阅的组件。"
     "从单包迁移时请先核对变化，确认后手动更新，再到 Codex 审阅新来源。"
     "Hook 或权限发生变化仍需本人确认。第四代日用规则只更新版本标记，正文未变。"
@@ -54,6 +56,13 @@ def release_date(issued):
 
 # Public summaries only. A publisher's full notes belong in the Console.
 PUBLIC_SUMMARIES = {
+    "0.3.12": (
+        "Codex 现在能核对独立连接的项目回执。请手动升级并在 Codex 中重新审阅 Hook。",
+        (
+            "Codex now checks project receipts separately for each connection. "
+            "Update manually and review the changed hooks in Codex."
+        ),
+    ),
     "0.3.11": (
         "Codex 的三个 Hook 已拆分到独立组件。首次迁移需手动确认并审阅新来源，后续兼容升级保留原组件。",
         (

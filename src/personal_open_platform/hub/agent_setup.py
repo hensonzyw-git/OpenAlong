@@ -40,7 +40,7 @@ CONNECTOR = "openalong_connect.pyz"
 MARKET = "openalong-local"
 PLUGIN = "openalong@" + MARKET
 HOOK_PLUGIN = "openalong-hooks@" + MARKET
-HOOK_REVISION = "1.0.0"
+HOOK_REVISION = "1.0.1"
 HOOK_CODE = ""
 MANUAL_EXPORT = False
 URL = ""
@@ -49,6 +49,16 @@ MCP_TOOL = (
     r"mcp__(?:codex_apps__openalong(?:__|[._])|"
     r"(?:plugin_openalong_|plugin:openalong:)?openalong__)"
     r"project[._](list|context|append|search)"
+)
+CODEX_TOOL = (
+    r"(?:" + MCP_TOOL + r"|mcp__openalong_cloud__project_(list|context|append|search))"
+)
+CODEX_ROUTES = (
+    "openalong",
+    "openalong_cloud",
+    "codex_apps",
+    "plugin_openalong_openalong",
+    "plugin:openalong:openalong",
 )
 CHECK_SCOPE = (
     "本人拒绝或未授权时跳过，勿补传被拒内容。"
@@ -428,6 +438,49 @@ def checkpoint(host):
     return db
 
 
+def hook_scope(db, host, name, data, tree, session, rid, head):
+    """Select one verified entry point per session. Never infer one from a receipt."""
+    if host != "codex":
+        return tree, digest(tree + "\n" + session), rid
+    # Only Git locators survive on the original MCP path. No pre-split session
+    # can authorize a receipt, even if its project and repository still match.
+    scopes = {}
+    for route in CODEX_ROUTES:
+        suffix = "" if route == "openalong" else "\n" + route
+        scopes[route] = (
+            digest(tree + suffix) if suffix else tree,
+            digest(compact([tree, session, route])),
+            rid + suffix,
+        )
+    ids = [(sid,) for _, sid, _ in scopes.values()]
+    if name == "SessionStart":
+        db.executemany("DELETE FROM sessions WHERE id=?", ids)
+        for key, _, _ in scopes.values():
+            db.execute(
+                "INSERT INTO points VALUES(?,?,NULL) ON CONFLICT(worktree) "
+                "DO UPDATE SET head=excluded.head WHERE owner IS NULL",
+                (key, head),
+            )
+        return scopes["openalong"]
+    if name == "Stop":
+        active = [
+            scope
+            for scope in scopes.values()
+            if db.execute("SELECT 1 FROM sessions WHERE id=?", (scope[1],)).fetchone()
+        ]
+        return active[0] if len(active) == 1 else None
+    # The caller already matched the entire name. The three codex_apps
+    # separators are aliases of the same connector.
+    server = data["tool_name"].split("__", 2)[1]
+    scope = scopes[server]
+    if data["tool_name"].endswith("list"):
+        # Keep the prompt fingerprint when refreshing this same route.
+        db.executemany(
+            "DELETE FROM sessions WHERE id=?", [i for i in ids if i[0] != scope[1]]
+        )
+    return scope
+
+
 def hook(host, data):
     """Produce a single recheck request. The Agent must verify and call MCP itself."""
     name, session = data.get("hook_event_name"), data.get("session_id")
@@ -439,10 +492,11 @@ def hook(host, data):
         return {}
     tool = ""
     if name == "PostToolUse":
-        match = re.fullmatch(MCP_TOOL, data.get("tool_name", ""))
+        matcher = CODEX_TOOL if host == "codex" else MCP_TOOL
+        match = re.fullmatch(matcher, data.get("tool_name", ""))
         if not match:
             return {}
-        tool = match[1]
+        tool = match[match.lastindex]
     root, rid, source = repository(Path(data["cwd"]).resolve())
     if root == Path.home() or root.parent == root:
         return {}
@@ -460,9 +514,12 @@ def hook(host, data):
     if head and not SHA.fullmatch(head):
         return {}
     tree = digest(str(root) + "\n" + rid)
-    sid = digest(tree + "\n" + session)
     with closing(checkpoint(host)) as db, db:
         db.execute("BEGIN IMMEDIATE")
+        scope = hook_scope(db, host, name, data, tree, session, rid, head)
+        if scope is None:
+            return {}
+        tree, sid, project_scope = scope
         db.execute("INSERT OR IGNORE INTO points VALUES(?,?,NULL)", (tree, head))
         base, owner = db.execute(
             "SELECT head, owner FROM points WHERE worktree=?", (tree,)
@@ -497,7 +554,7 @@ def hook(host, data):
                 if any(b.get("repository_id") == rid for b in p["bindings"])
             ]
             first = db.execute(
-                "INSERT OR IGNORE INTO seen VALUES(?)", (digest(rid),)
+                "INSERT OR IGNORE INTO seen VALUES(?)", (digest(project_scope),)
             ).rowcount
             if (
                 len(matches) != 1
@@ -518,7 +575,7 @@ def hook(host, data):
                         "可提示本人预览迁入或核对 Console 权限。未经确认不建项、不上传。",
                     )
                 return {}
-            current = digest(matches[0]["id"] + "\n" + rid)
+            current = digest(matches[0]["id"] + "\n" + project_scope)
             if owner != current:
                 if owner:
                     # Never attribute the former binding's missing work to a new project.
@@ -540,7 +597,7 @@ def hook(host, data):
             return {}
         args = data.get("tool_input")
         if tool in ("context", "search", "append") and not valid_project_result(
-            tool, args, response, owner, rid
+            tool, args, response, owner, project_scope
         ):
             # An error is not a receipt. Keep pending commits until a fresh list.
             db.execute("DELETE FROM sessions WHERE id=?", (sid,))
@@ -611,6 +668,8 @@ def hook(host, data):
             "仅记必要事实并核对成功回执。参数校验失败、归属不明、没有权限、离线或开关关闭时停止，不改用其他模式。"
             + compact(missing)
         )
+        if host == "codex":
+            reason = "仅用本次核对的同一连接查重和核验，勿改用另一连接补传。" + reason
         if active[0] == digest(reason):
             return {}
         db.execute("UPDATE sessions SET prompted=? WHERE id=?", (digest(reason), sid))
@@ -642,6 +701,7 @@ def build_hook_program(web=None, resource=None, root=None):
         "valid_project_result",
         "private_folder",
         "checkpoint",
+        "hook_scope",
         "hook",
         "hashes",
         "update_home",
@@ -678,6 +738,8 @@ def build_hook_program(web=None, resource=None, root=None):
         "HOOK_PLUGIN": HOOK_PLUGIN,
         "HOOK_REVISION": HOOK_REVISION,
         "MCP_TOOL": MCP_TOOL,
+        "CODEX_TOOL": CODEX_TOOL,
+        "CODEX_ROUTES": CODEX_ROUTES,
         "CHECK_SCOPE": CHECK_SCOPE,
     }
     chunks.extend(f"{k} = {v!r}\n" for k, v in constants.items())
@@ -704,7 +766,7 @@ def codex_hook_files(code, python, *, revision=None):
         name: [{"hooks": [{"type": "command", "command": command, "timeout": 12}]}]
         for name in ("SessionStart", "PostToolUse", "Stop")
     }
-    hooks["PostToolUse"][0]["matcher"] = "^" + MCP_TOOL + "$"
+    hooks["PostToolUse"][0]["matcher"] = "^" + CODEX_TOOL + "$"
     manifest = {
         "name": "openalong-hooks",
         "version": revision,
@@ -826,7 +888,7 @@ def codex_event(data):
         if event_name == "SessionStart":
             observed["started_at"] = int(time.time())
         elif (
-            re.fullmatch(MCP_TOOL, data.get("tool_name", ""))
+            re.fullmatch(CODEX_TOOL, data.get("tool_name", ""))
             and data["tool_name"].endswith("list")
             and isinstance(unpack(data.get("tool_response")).get("projects"), list)
         ):

@@ -770,6 +770,7 @@ def test_nested_failure_is_not_a_receipt_for_git_or_discussion(repo, run_hook):
     ("host", "prefix", "shape"),
     [
         ("codex", "mcp__openalong__", "rpc"),
+        ("codex", "mcp__openalong_cloud__", "rpc"),
         ("codex", "mcp__codex_apps__openalong__", "blocks"),
         ("codex", "mcp__codex_apps__openalong_", "rpc"),
         ("codex", "mcp__codex_apps__openalong.", "blocks"),
@@ -797,6 +798,12 @@ def test_plugin_hook_protocol(repo, run_hook, host, prefix, shape):
     )
     for name in ("project_list", "project_context", "project_append", "project_search"):
         assert re.fullmatch(matcher, prefix + name)
+    assert bool(re.fullmatch(matcher, "mcp__openalong_cloud__project_list")) == (
+        host == "codex"
+    )
+    assert not re.fullmatch(matcher, "mcp__openalong_cloud_test__project_list")
+    assert not re.fullmatch(matcher, "mcp__openalong_cloud__project_list_extra")
+    assert not re.fullmatch(matcher, "mcp__openalong_cloud__project_create")
     assert not re.fullmatch(matcher, "mcp__other_openalong__project_list")
     assert not re.fullmatch(matcher, "mcp__openalong_project_list")
     assert not re.fullmatch(matcher, "mcp__codex_apps__openalong_project_context_extra")
@@ -856,6 +863,113 @@ def test_plugin_hook_protocol(repo, run_hook, host, prefix, shape):
     )
     sha = commit(repo)
     assert sha in send("Stop", host=host)["reason"]
+
+
+CLOUD = "mcp__openalong_cloud__project_"
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "mcp__openalong__project_",
+        "mcp__codex_apps__openalong__project_",
+        "mcp__plugin_openalong_openalong__project_",
+        "mcp__plugin:openalong:openalong__project_",
+    ],
+)
+def test_codex_receipts_require_current_connection(repo, run_hook, other):
+    rid, send = run_hook
+    args = {"project_id": "project-id"}
+    response = {"id": "project-id", "proactive": True, "can_append": True}
+
+    def call(prefix, op, result=None, **extra):
+        return send(op, tool_name=prefix + op, result=result, tool_input=args | extra)
+
+    send("SessionStart")
+    assert not call(CLOUD, "list")
+    assert not call(other, "context", response)
+    assert call(CLOUD, "context", response)
+    sha = commit(repo)
+    receipt = {"status": "recorded", "record_id": "ok"}
+    record = {"commit": sha, "repository_id": rid}
+    assert not call(other, "append", receipt, **record)
+    assert not call(other, "search", {"records": [record]})
+    assert sha in send("Stop")["reason"]
+    assert not send("Stop")
+    assert sha in str(call(other, "list"))
+    assert not call(CLOUD, "context", response)
+    assert call(other, "context", response)
+    assert not call(other, "search", {"records": [record]})
+    assert not send("Stop")
+    assert sha in str(call(CLOUD, "list"))
+    assert not call(CLOUD, "append", receipt, **record)
+    assert not send("Stop")
+    assert not call(other, "list")
+    assert not call(CLOUD, "list")
+
+
+def test_cloud_scope_fails_closed(repo, run_hook):
+    _, send = run_hook
+    args = {"project_id": "project-id"}
+    ok = {"id": "project-id", "proactive": True, "can_append": True}
+
+    def read(**changes):
+        return send(
+            "context", tool_name=CLOUD + "context", tool_input=args, result=ok | changes
+        )
+
+    send("SessionStart")
+    send("list")
+    sha = commit(repo)
+    for options in (
+        {"can_append": False},
+        {"proactive": False},
+        {"result": {"error": "offline"}},
+    ):
+        assert not send("list", tool_name=CLOUD + "list", **options)
+        assert not read()
+        assert not send("Stop")
+    for bad in (
+        {"id": "other"},
+        {"can_append": False},
+        {"proactive": False},
+        {"error": "offline"},
+    ):
+        send("list", tool_name=CLOUD + "list")
+        assert read()
+        assert not read(**bad)
+        assert not read()
+    send("list", tool_name=CLOUD + "list")
+    send("SessionStart")
+    assert not read()
+    assert sha in str(send("list"))
+    assert not send("list", tool_name=CLOUD + "list", host="claude")
+    assert not send(
+        "context",
+        tool_name=CLOUD + "context",
+        host="claude",
+        tool_input=args,
+        result=ok,
+    )
+
+
+def test_cloud_does_not_adopt_pre_split_sessions(repo, run_hook):
+    from contextlib import closing
+
+    rid, send = run_hook
+    tree = setup.digest(str(repo.resolve()) + "\n" + rid)
+    owner = setup.digest("project-id\n" + rid)
+    send("SessionStart")
+    with closing(setup.checkpoint("codex")) as db, db:
+        db.execute("UPDATE points SET owner=? WHERE worktree=?", (owner, tree))
+        db.execute(
+            "INSERT INTO sessions VALUES(?,?,NULL)",
+            (setup.digest(tree + "\none"), owner),
+        )
+        db.execute("INSERT INTO pending VALUES(?,?,?)", (owner, "a" * 40, 1))
+    assert not send("Stop")
+    assert not send("list", tool_name=CLOUD + "list")
+    assert "a" * 40 in str(send("list"))
 
 
 def test_unbound_checkpoint_never_creates_local_state(private_home, monkeypatch):
